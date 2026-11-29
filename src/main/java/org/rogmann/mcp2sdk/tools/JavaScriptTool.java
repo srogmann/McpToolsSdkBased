@@ -20,12 +20,14 @@ import org.rogmann.mcp2sdk.agent.ForkCallers;
 import org.rogmann.mcp2sdk.js.GraalProxies;
 import org.rogmann.mcp2sdk.js.JsAgentBoardBridge;
 import org.rogmann.mcp2sdk.js.JsArchiveBridge;
+import org.rogmann.mcp2sdk.js.JsAsn1Bridge;
 import org.rogmann.mcp2sdk.js.JsCryptoBridge;
 import org.rogmann.mcp2sdk.js.JsDiffBridge;
 import org.rogmann.mcp2sdk.js.JsErrorCode;
 import org.rogmann.mcp2sdk.js.JsFileSystem;
 import org.rogmann.mcp2sdk.js.JsFileSystemBridge;
 import org.rogmann.mcp2sdk.js.JsGitBridge;
+import org.rogmann.mcp2sdk.js.JsHtmlBridge;
 import org.rogmann.mcp2sdk.js.JsImageBridge;
 import org.rogmann.mcp2sdk.js.JsJavapBridge;
 import org.rogmann.mcp2sdk.js.JsM2Bridge;
@@ -36,6 +38,7 @@ import org.rogmann.mcp2sdk.js.JsRagBridge;
 import org.rogmann.mcp2sdk.js.JsSearchBridge;
 import org.rogmann.mcp2sdk.js.JsSQLiteBridge;
 import org.rogmann.mcp2sdk.js.JsXmlBridge;
+import org.rogmann.mcp2sdk.js.JsYamlBridge;
 import org.rogmann.mcp2sdk.pdfedit.JsPdfEditBridge;
 import org.rogmann.mcp2sdk.poi.DocxToolBoxJsBridge;
 import org.rogmann.mcp2sdk.poi.PoiToolBoxJsBridge;
@@ -76,6 +79,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link Context} from the waiting thread; the caller then receives an error containing the
  * JavaScript stack of the cancellation point plus the output produced so far, while the full Java
  * stack trace is written to the server's error log.
+ * </p>
+ * <p>
+ * The output returned to the caller is clipped to a limit of characters (default
+ * {@value #DEFAULT_MAX_OUTPUT_CHARS}, overridable per call via {@code limit}): a faulty script
+ * may produce a huge output, and a clipped output shows the first {@code limit} characters, a
+ * note naming the number of omitted characters, and the last
+ * {@value #TRUNCATED_OUTPUT_TAIL_CHARS} characters.
  * </p>
  * <p>
  * For that cancellation the script cannot run on the calling thread: a GraalVM {@link Context} is
@@ -121,6 +131,27 @@ public class JavaScriptTool {
 
     /** Maximum number of characters of already produced output reported in a timeout message. */
     private static final int MAX_TIMEOUT_OUTPUT_CHARS = 4000;
+
+    /**
+     * Default upper bound of the characters returned as the tool's output (overridable per call
+     * via {@code limit}). A faulty script (e.g. an accidental {@code console.log} inside a loop)
+     * can produce an output of many megabytes; that fills the caller's context window, and the
+     * useful part of the answer is lost. The output is therefore clipped by default.
+     */
+    private static final int DEFAULT_MAX_OUTPUT_CHARS = 80_000;
+
+    /** Smallest accepted output limit (characters). */
+    private static final int MIN_OUTPUT_LIMIT_CHARS = 1;
+
+    /** Largest accepted output limit (characters) - a safety net, not a recommendation. */
+    private static final int MAX_OUTPUT_LIMIT_CHARS = 1_000_000;
+
+    /**
+     * Number of characters from the end of a clipped output which are still shown. The tail
+     * carries the interesting part (the last lines of a log, the final state, the summary), so a
+     * clipped output is not merely cut at the limit.
+     */
+    private static final int TRUNCATED_OUTPUT_TAIL_CHARS = 200;
 
     /** Maximum length of the source snippet shown for a JavaScript stack frame. */
     private static final int MAX_SNIPPET_CHARS = 160;
@@ -189,6 +220,17 @@ public class JavaScriptTool {
         LinkedHashMap<String, JsModuleInterface> modules = new LinkedHashMap<>();
         modules.put("fs", new JsFileSystemBridge());
         modules.put("crypto", new JsCryptoBridge());
+        // Read-only ASN.1 reader (docs/js/asn1.md): the ENCODING of X.690 (BER, with the DER
+        // restrictions reported as findings), not the notation of X.680 - no schema is needed
+        // and none is consulted. info() says what the bytes are and whether they are DER,
+        // dump() prints the usual formatted form (dumpasn1/openssl style), tree()/at()/value()/
+        // bytes() give the same data to a script, oid()/oids() name the identifiers. Sources are
+        // paths, archive display paths, bytes or PEM text. A namespace of its own and not part
+        // of `crypto`: it shares the file-format world of certificates and PKCS#12 but none of
+        // that module's API (no key, no cipher, no padding), and it needs its own budgets and
+        // findings - a TLV reader is a fuzz target, so depth, element count and output size are
+        // bounded (JsAsn1Limits).
+        modules.put("asn1", new JsAsn1Bridge());
         modules.put("archive", new JsArchiveBridge());
         modules.put("pdf", new JsPdfBridge());
         modules.put("pdfedit", new JsPdfEditBridge());
@@ -216,12 +258,26 @@ public class JavaScriptTool {
         // download is the single, switchable exception). Disable with
         // -Dmcp2sdk.module.m2.enabled=false.
         modules.put("m2", new JsM2Bridge());
+        // Strict subset verification for machine-maintained YAML registers and approval
+        // requests (parse/verify/diff). No false green: constructs outside the declared
+        // subset (anchors, aliases, tags, flow collections, duplicate keys, ...) are hard
+        // errors; schema-driven checks are data-driven (no register names in code).
+        // Uses the snakeyaml-engine already on the classpath - no new dependency.
+        modules.put("yaml", new JsYamlBridge());
         // Controlled XML reading: structure discovery and streaming via StAX (constant memory,
         // any size), XPath 1.0 queries over a per-call DOM cache, archive paths
         // ("release.tar#dir/doc.xml"). Nothing is fetched from the network: a DOCTYPE resolves
         // as a local file if one exists and is reported otherwise, so DTD-heavy documents stay
         // analysable. Zero-hit queries explain themselves (docs/js/xml.md).
         modules.put("xml", new JsXmlBridge());
+        // HTML reading and conversion on jsoup (docs/js/html.md): measure first (stats), outline
+        // second (a tree whose every line carries a reference, a fingerprint and - when useful -
+        // a source line span), read third (one addressed node as Markdown). The three share one
+        // builder, so the statistics in the outline's header are the output of html.stats.
+        // Sources are resolved like fs/xml/search (path, 'archive.zip#page.html', bytes, inline
+        // text) and nothing is fetched: this module converts what it is given, fetching is a
+        // module of its own with its own host list.
+        modules.put("html", new JsHtmlBridge());
         modules.put("poi", new PoiToolBoxJsBridge());
         modules.put("docx", new DocxToolBoxJsBridge());
         modules.put("pptx", new PptxToolBoxJsBridge());
@@ -410,11 +466,21 @@ public class JavaScriptTool {
           .append(EFFECTIVE_DEFAULT_TIMEOUT_SECONDS)
           .append(" s, override with 'timeoutSeconds'); a script exceeding it is cancelled and the")
           .append(" JavaScript stack of the cancellation point is reported.");
+        sb.append(" The output is capped at ")
+          .append(DEFAULT_MAX_OUTPUT_CHARS)
+          .append(" characters by default (override with 'limit'); a clipped output shows the first")
+          .append(" 'limit' characters, a note naming the number of omitted characters, and the last ")
+          .append(TRUNCATED_OUTPUT_TAIL_CHARS)
+          .append(" characters - log less or write the data to a file with fs.writeFile.");
         sb.append(" CommonJS-style project modules are supported: load('./lib.js') or")
           .append(" load('./lib.js', {sha256: '<64 hex chars>'}) (also require('./lib.js'))")
           .append(" evaluate .js files from the permitted directories; paths starting with")
           .append(" './' or '../' are resolved relative to the file given as 'path' (project")
           .append(" base for inline scripts).");
+        sb.append(" Arrays and objects a module returns are JavaScript arrays/objects over the")
+          .append(" module's Java data; some of them are read-only, so sort()/push()/splice() on")
+          .append(" such a value fail with 'Message not supported.' - copy before modifying:")
+          .append(" Array.from(x), [...x] or x.toSorted(cmp).");
         return sb.toString();
     }
 
@@ -467,6 +533,18 @@ public class JavaScriptTool {
                 + "that exceeds the timeout is cancelled; the error message then contains the "
                 + "JavaScript stack at the cancellation point and the output written so far.");
         properties.put("timeoutSeconds", timeoutProp);
+
+        Map<String, Object> limitProp = new HashMap<>();
+        limitProp.put("type", "integer");
+        limitProp.put("description",
+                "Optional upper bound of the number of characters returned as output (default "
+                + DEFAULT_MAX_OUTPUT_CHARS + ", allowed " + MIN_OUTPUT_LIMIT_CHARS + ".."
+                + MAX_OUTPUT_LIMIT_CHARS + "). A faulty script may produce a huge output; with "
+                + "this limit the result contains the first 'limit' characters, a note how many "
+                + "characters were left out, and the last " + TRUNCATED_OUTPUT_TAIL_CHARS
+                + " characters. The script itself is not stopped by this limit - use "
+                + "timeoutSeconds for that, or write the data to a file with fs.writeFile.");
+        properties.put("limit", limitProp);
 
         // At least one of 'script' or 'path' must be provided; enforced in call().
         JsonSchema inputSchema = new JsonSchema("object", properties, List.of(), null, null, null);
@@ -546,6 +624,16 @@ public class JavaScriptTool {
                 .build();
         }
 
+        final int maxOutputChars;
+        try {
+            maxOutputChars = resolveOutputLimit(arguments.get("limit"));
+        } catch (IllegalArgumentException e) {
+            return CallToolResult.builder()
+                .isError(true)
+                .addTextContent(e.getMessage())
+                .build();
+        }
+
         final String script;
         final String sourceName;
         if (oPath == null) {
@@ -579,7 +667,7 @@ public class JavaScriptTool {
         // an ordinary conversation is nobody's fork thread.
         ForkCallers.Caller forkCaller = ForkCallers.callerOf(exchange,
                 System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds));
-        return runScript(script, sourceName, timeoutSeconds,
+        return runScript(script, sourceName, timeoutSeconds, maxOutputChars,
                 (oPath != null) ? oPath.toString() : null, forkCaller);
     }
 
@@ -609,6 +697,66 @@ public class JavaScriptTool {
                     + MIN_TIMEOUT_SECONDS + " and " + MAX_TIMEOUT_SECONDS + ", got: " + argument);
         }
         return seconds;
+    }
+
+    /**
+     * Resolves the effective output limit from the optional {@code limit} argument.
+     * @param argument the raw argument value ({@code null} = not given)
+     * @return the maximum number of characters returned as output
+     * @throws IllegalArgumentException if the value is not a number or out of the allowed range
+     */
+    private static int resolveOutputLimit(Object argument) {
+        if (argument == null) {
+            return DEFAULT_MAX_OUTPUT_CHARS;
+        }
+        long chars;
+        if (argument instanceof Number number) {
+            chars = Math.round(number.doubleValue());
+        } else {
+            try {
+                chars = Long.parseLong(argument.toString().trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Parameter 'limit' must be a number of "
+                        + "characters, got: " + argument);
+            }
+        }
+        if (chars < MIN_OUTPUT_LIMIT_CHARS || chars > MAX_OUTPUT_LIMIT_CHARS) {
+            throw new IllegalArgumentException("Parameter 'limit' must be between "
+                    + MIN_OUTPUT_LIMIT_CHARS + " and " + MAX_OUTPUT_LIMIT_CHARS + ", got: "
+                    + argument);
+        }
+        return (int) chars;
+    }
+
+    /**
+     * Clips an output text to the given number of characters.
+     * <p>
+     * A script whose output exceeds the limit (a {@code console.log} in a loop, a dump of a huge
+     * data structure) would flood the caller's context. Such an output is replaced by its first
+     * {@code limitChars} characters, a note naming the number of omitted characters, and its last
+     * {@link #TRUNCATED_OUTPUT_TAIL_CHARS} characters - the end of a log usually carries the
+     * interesting part, so it is kept as well.
+     * </p>
+     * @param text the output text (may be {@code null})
+     * @param limitChars the maximum number of leading characters to keep
+     * @return the (possibly shortened) text, with a truncation marker in between
+     */
+    private static String limitOutput(String text, int limitChars) {
+        if (text == null) {
+            return null;
+        }
+        int tailChars = TRUNCATED_OUTPUT_TAIL_CHARS;
+        if (text.length() <= (long) limitChars + tailChars) {
+            return text;
+        }
+        int omitted = text.length() - limitChars - tailChars;
+        String marker = "\n[... output truncated by 'limit': " + omitted + " of " + text.length()
+                + " characters omitted; shown are the first " + limitChars + " and the last "
+                + tailChars + " characters - pass a higher 'limit', log less, or write the data "
+                + "to a file with fs.writeFile ...]\n";
+        LOGGER.warn("JavaScript output clipped to the limit of {} characters ({} of {} characters "
+                + "omitted).", limitChars, omitted, text.length());
+        return text.substring(0, limitChars) + marker + text.substring(text.length() - tailChars);
     }
 
     /**
@@ -653,13 +801,14 @@ public class JavaScriptTool {
      * @param script the JavaScript source code to execute
      * @param sourceName a human-readable name for logging (e.g. "inline" or the file path)
      * @param timeoutSeconds maximum execution time in seconds
+     * @param maxOutputChars maximum number of leading output characters to return
      * @param basePath display path of the file executed via the 'path' parameter (null for
      *        inline-only); the base for resolving relative paths in require()/load()
      * @param forkCaller the fork thread behind this call, or {@code null} (the usual case)
      * @return the tool call result
      */
     private CallToolResult runScript(String script, String sourceName, long timeoutSeconds,
-            String basePath, ForkCallers.Caller forkCaller) {
+            int maxOutputChars, String basePath, ForkCallers.Caller forkCaller) {
         LOGGER.info("Executing JavaScript ({}, timeout {} s): {}", sourceName, timeoutSeconds, script);
 
         // The stdout capture buffer is created here (not in the worker) so that the output written
@@ -676,8 +825,8 @@ public class JavaScriptTool {
 
         Future<CallToolResult> future = JS_EXECUTOR.submit(() -> {
             workerRef.set(Thread.currentThread());
-            return executeInSandbox(script, sourceName, timeoutSeconds, baosOut, cancelRequested,
-                    contextRef, basePath, forkCaller);
+            return executeInSandbox(script, sourceName, timeoutSeconds, maxOutputChars, baosOut,
+                    cancelRequested, contextRef, basePath, forkCaller);
         });
 
         try {
@@ -830,6 +979,7 @@ public class JavaScriptTool {
      * @param script the JavaScript source code
      * @param sourceName a human-readable name for logging and for the JavaScript source name
      * @param timeoutSeconds the timeout applied by the caller (used in the timeout message)
+     * @param maxOutputChars maximum number of leading output characters returned to the caller
      * @param baosOut the (caller-owned) stdout capture buffer
      * @param cancelRequested cancellation flag
      * @param contextRef reference to publish the created context
@@ -840,8 +990,8 @@ public class JavaScriptTool {
      * @return the tool call result
      */
     private CallToolResult executeInSandbox(String script, String sourceName, long timeoutSeconds,
-            ByteArrayOutputStream baosOut, AtomicBoolean cancelRequested, AtomicReference<Context> contextRef,
-            String basePath, ForkCallers.Caller forkCaller) {
+            int maxOutputChars, ByteArrayOutputStream baosOut, AtomicBoolean cancelRequested,
+            AtomicReference<Context> contextRef, String basePath, ForkCallers.Caller forkCaller) {
 
         // Capture console.log output (stdout)
         PrintStream outCapture = new PrintStream(baosOut, true, StandardCharsets.UTF_8);
@@ -918,6 +1068,14 @@ public class JavaScriptTool {
                 LOGGER.debug("Module '{}' bound to JavaScript context", m.getNamespace());
                 if (resource != null) {
                     callResources.add(resource);
+                }
+                // Let the namespace know its own name: a failed member access then answers within
+                // the module that was accessed (fs.list -> fs.readdir/fs.listFiles) instead of
+                // listing candidates from every module (see GraalProxies.moduleNamespace).
+                String namespace = m.getNamespace();
+                if (jsBindings.hasMember(namespace)) {
+                    jsBindings.putMember(namespace,
+                            GraalProxies.moduleNamespace(namespace, jsBindings.getMember(namespace)));
                 }
                 if (m.hasRequireAlias()) {
                     requireNames.add(m.getNamespace());
@@ -1063,6 +1221,9 @@ public class JavaScriptTool {
                 LOGGER.warn("JavaScript stderr output: {}", capturedErr);
             }
 
+            // Cap the output: a faulty script may have logged megabytes.
+            capturedOutput = limitOutput(capturedOutput, maxOutputChars);
+
             LOGGER.info("JavaScript executed successfully, output: {}", capturedOutput);
 
             state.callsOk().incrementAndGet();
@@ -1085,6 +1246,9 @@ public class JavaScriptTool {
             String thrownMessage = shortenMessage(e.getMessage());
             sbMsg.append(thrownMessage);
             String identifierHint = GraalProxies.unknownIdentifierHint(e.getMessage(), MODULE_MEMBERS);
+            // A rejected write on a result proxy reads "Message not supported." and says nothing
+            // else; the copy recipes are the answer (docs/js/modules.md, 'Result values').
+            String readOnlyHint = GraalProxies.readOnlyProxyHint(e.getMessage());
             // The stable code goes before the details: a caller can branch on it instead of
             // matching the prose (docs/js/modules.md, 'Error codes').
             sbMsg.append("\nError code: ").append(errorCode(e, identifierHint));
@@ -1110,9 +1274,16 @@ public class JavaScriptTool {
                     sbMsg.append(String.format("\nSource location: (line %d, column %d)",
                             loc.getStartLine(), loc.getStartColumn()));
                 }
-                sbMsg.append(buildHint(e.getMessage()));
+                // One hint, not two: the module tip ("Only the modules this tool binds exist")
+                // would be wrong for a read-only write, because a module call was the reason.
+                if (readOnlyHint.isEmpty()) {
+                    sbMsg.append(buildHint(e.getMessage()));
+                }
             }
-            String errorMessage = sbMsg.toString();
+            if (!readOnlyHint.isEmpty()) {
+                sbMsg.append("\nHint: ").append(readOnlyHint);
+            }
+            String errorMessage = limitOutput(sbMsg.toString(), maxOutputChars);
             // The exception (and with it the Java stack trace, GraalVM also prints the JavaScript
             // frames) goes to the error log, not to the caller.
             LOGGER.error("Error during JavaScript execution ({}): {}", sourceName, errorMessage, e);
