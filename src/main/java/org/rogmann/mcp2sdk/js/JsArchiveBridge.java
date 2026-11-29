@@ -40,13 +40,14 @@ import java.util.Set;
  * The resulting object is intended to be bound as {@code "archive"} in the JavaScript bindings.
  * </p>
  *
- * <h3>ZIP writing is opt-in</h3>
+ * <h3>ZIP writing is on by default</h3>
  * <p>
- * {@code zipCreate}, {@code zipEntryWrite} and {@code zipEntryDelete} require the system
- * property {@code mcp.js.archive.readonly=false}; if it is absent the methods exist but fail
- * with an explanatory error, so callers get a clear message
- * instead of "is not a function". {@code archive.status()} reports the current state and
- * {@code archive.help()} renders the write section accordingly. tar has no write support.
+ * {@code zipCreate}, {@code zipEntryWrite} and {@code zipEntryDelete} run unless the system
+ * property {@code mcp.js.archive.write=false} switches them off (the legacy
+ * {@code mcp.js.archive.readonly=false} still enables them); when they are off, the methods exist
+ * but fail with an explanatory error, so callers get a clear message instead of "is not a
+ * function". {@code archive.status()} reports the current state and {@code archive.help()} renders
+ * the write section accordingly. tar has no write support.
  * </p>
  *
  * <h3>Usage in JavaScript</h3>
@@ -78,7 +79,8 @@ public class JsArchiveBridge implements JsModuleInterface {
     private static final Set<String> CREATE_OPTIONS = Set.of("overwrite", "comment", "level");
 
     /** Supported options of {@code zipEntryWrite(path, name, data, options)} (strict). */
-    private static final Set<String> ENTRY_WRITE_OPTIONS = Set.of("method", "mtime", "encoding");
+    private static final Set<String> ENTRY_WRITE_OPTIONS = Set.of("method", "mtime", "encoding",
+            "mustExist");
 
     /** Supported members of one entry object of {@code zipCreate} (strict). */
     private static final Set<String> ENTRY_MEMBERS = Set.of("name", "data", "text", "method", "mtime",
@@ -95,9 +97,14 @@ public class JsArchiveBridge implements JsModuleInterface {
 
     @Override
     public String getSummary() {
+        // The description is built once; it advertises the write functions only when this server
+        // can actually run them (the switch is the operator's, not the caller's).
+        String write = JsArchive.isWriteAvailable()
+                ? "; ZIP create/patch/delete (atomic rewrite, verified)"
+                : "; ZIP writing is switched off on this server";
         return "`archive.help()` explains ZIP/tar/gzip access (.tar.gz/.tgz are read in one call,"
                 + " gzip is auto-detected; archives inside archives via '#'-display paths or bytes,"
-                + " never unpacked; ZIP writing is opt-in, see `archive.status()`)";
+                + " never unpacked" + write + ")";
     }
 
     @Override
@@ -147,7 +154,7 @@ public class JsArchiveBridge implements JsModuleInterface {
             return toU8(uint8ArrayCtor, JsArchive.entryBytes(args[0].asString()));
         });
 
-        // ---- ZIP write (gated by the mcp.js.archive.readonly system property) ----
+        // ---- ZIP write (switchable with the mcp.js.archive.write system property) ----
         methods.put("zipCreate", (ProxyExecutable) args -> {
             requireArgs(args, 2, "zipCreate(path, entries[, options])");
             String path = args[0].asString();
@@ -164,7 +171,8 @@ public class JsArchiveBridge implements JsModuleInterface {
             EntryWriteOptions options = EntryWriteOptions.parse(argOrNull(args, 3));
             byte[] data = toEntryData(argOrNull(args, 2), options.encoding);
             return GraalProxies.toProxyObject(
-                    JsArchive.zipEntryWrite(path, name, data, options.method, options.mtimeMillis));
+                    JsArchive.zipEntryWrite(path, name, data, options.method, options.mtimeMillis,
+                            options.mustExist));
         });
 
         methods.put("zipEntryDelete", (ProxyExecutable) args -> {
@@ -409,6 +417,21 @@ public class JsArchiveBridge implements JsModuleInterface {
     }
 
     /**
+     * Names the value a flag option received, the way the message needs it: a string keeps its
+     * text ({@code 'yes'}), everything else is named by its type. The raw {@code Value} would
+     * print a host class name.
+     *
+     * @param value the offending value
+     * @return a short description for the error message
+     */
+    private static String describeOptionValue(Value value) {
+        if (value.isString()) {
+            return "'" + value.asString() + "'";
+        }
+        return "a " + GraalProxies.describeType(value);
+    }
+
+    /**
      * Options of {@code archive.zipCreate(path, entries, options)}:
      * {@code {overwrite: false, comment, level}} (strict).
      */
@@ -440,23 +463,35 @@ public class JsArchiveBridge implements JsModuleInterface {
 
     /**
      * Options of {@code archive.zipEntryWrite(path, name, data, options)}:
-     * {@code {method, mtime, encoding}} (strict).
+     * {@code {method, mtime, encoding, mustExist}} (strict).
      */
-    private record EntryWriteOptions(String method, Long mtimeMillis, String encoding) {
+    private record EntryWriteOptions(String method, Long mtimeMillis, String encoding,
+            boolean mustExist) {
 
         static EntryWriteOptions parse(Value options) {
             if (options == null) {
-                return new EntryWriteOptions(null, null, null);
+                return new EntryWriteOptions(null, null, null, false);
             }
             if (!options.hasMembers()) {
                 throw new IllegalArgumentException("zipEntryWrite: options must be an object "
-                        + "{method, mtime, encoding} or omitted");
+                        + "{method, mtime, encoding, mustExist} or omitted");
             }
             rejectUnknownMembers(options, ENTRY_WRITE_OPTIONS, "zipEntryWrite options",
-                    "method, mtime, encoding");
+                    "method, mtime, encoding, mustExist");
+            Value mustExistValue = member(options, "mustExist");
+            boolean mustExist = false;
+            if (mustExistValue != null) {
+                // A flag is true or false - a truthy string would decide silently whether the
+                // archive may grow (see poi.help, 'Arguments and errors').
+                if (!mustExistValue.isBoolean()) {
+                    throw new IllegalArgumentException("zipEntryWrite options.mustExist must be"
+                            + " true or false, but was " + describeOptionValue(mustExistValue));
+                }
+                mustExist = mustExistValue.asBoolean();
+            }
             return new EntryWriteOptions(stringMember(options, "method", "zipEntryWrite options"),
                     toMtimeMillis(member(options, "mtime"), "zipEntryWrite options.mtime"),
-                    stringMember(options, "encoding", "zipEntryWrite options"));
+                    stringMember(options, "encoding", "zipEntryWrite options"), mustExist);
         }
     }
 }

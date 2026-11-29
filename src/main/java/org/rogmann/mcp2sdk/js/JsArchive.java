@@ -54,11 +54,13 @@ import org.slf4j.LoggerFactory;
  * result the caller uses {@code fs.writeBytes(...)}.
  * </p>
  * <p>
- * <strong>ZIP writing is disabled by default.</strong> The modifying operations
- * {@link #zipCreate}, {@link #zipEntryWrite} and {@link #zipEntryDelete} require the system
- * property {@value #PROP_READONLY}{@code =false}; an absent property means
- * <em>read-only</em> and the operations fail with an explanatory error.
- * tar is read-only in every configuration.
+ * <strong>ZIP writing is enabled by default and can be switched off.</strong> The modifying
+ * operations {@link #zipCreate}, {@link #zipEntryWrite} and {@link #zipEntryDelete} run unless
+ * {@value #PROP_WRITE}{@code =false} is set; they then fail with an explanatory error. The
+ * former gate {@value #PROP_READONLY}{@code =false} is still honoured. Writing ZIP archives is
+ * no new capability for a script - {@code fs.writeFile}/{@code fs.writeBytes} write any bytes
+ * inside the base directory, a ZIP included - it is the tested, verifying way to do it (atomic
+ * replace, CRC check, limits, warnings). tar is read-only in every configuration.
  * </p>
  * <p>
  * Archive files must live inside the project base directory and are resolved with the same
@@ -94,7 +96,7 @@ import org.slf4j.LoggerFactory;
  * no temporary file. {@link #entryBytes(String)} is the one-call form for a single entry.
  * </p>
  *
- * <h3>ZIP write access (opt-in, see {@value #PROP_READONLY})</h3>
+ * <h3>ZIP write access (on by default, see {@value #PROP_WRITE})</h3>
  * <p>
  * {@link #zipEntryWrite} and {@link #zipEntryDelete} rewrite the whole archive: the result
  * is written to a temporary file next to the target, verified (entry count and CRC of every
@@ -160,9 +162,9 @@ import org.slf4j.LoggerFactory;
  * var classes  = archive.zipEntries(jarBytes).map(e => e.name);
  * var foo      = archive.entry("app.ear#admin.war#WEB-INF/lib/util.jar#com/example/Foo.class");
  *
- * archive.status();                                  // { readonly: true|false, ... }
- * archive.zipCreate("fixtures/book.xlsx", [          // requires -Dmcp.js.archive.readonly=false
- *     {name: "[Content_Types].xml", text: '<?xml ...?>'},
+ * archive.status();                                  // { readonly: false, writeEnabled: true, ... }
+ * archive.zipCreate("fixtures/book.xlsx", [          // writing is on; -Dmcp.js.archive.write=false
+ *     {name: "[Content_Types].xml", text: '<?xml ...?>'},   // turns it off
  *     {name: "xl/workbook.xml", data: someBytes}]);
  * archive.zipEntryWrite("fixtures/book.xlsx", "xl/sharedStrings.xml", newXmlText);
  * archive.zipEntryDelete("app.jar", "old/Stale.class");
@@ -179,9 +181,27 @@ public class JsArchive {
     public static final long MAX_DECOMPRESSED_BYTES = 256L * 1024 * 1024;
 
     /**
-     * System property that gates the ZIP write operations. Absent means read-only
-     * (the safe default); writing has to be enabled explicitly with
-     * {@code -Dmcp.js.archive.readonly=false}. Read operations are never affected.
+     * System property that switches the ZIP write operations: {@code true} (the default) lets
+     * {@code zipCreate}, {@code zipEntryWrite} and {@code zipEntryDelete} run, {@code false}
+     * refuses them with an explanatory error. Read operations are never affected.
+     * <p>
+     * Writing a ZIP is not a new capability for a sandboxed script: {@code fs.writeFile} and
+     * {@code fs.writeBytes} write any bytes inside the base directory (and a caller who cannot
+     * use this module ends up assembling the ZIP in JavaScript - deflate, central directory, CRC -
+     * which is neither testable nor verifiable). This module is the checked way: the rewrite goes
+     * to a temporary file, is verified, and respects the limits below.
+     * </p>
+     */
+    public static final String PROP_WRITE = "mcp.js.archive.write";
+
+    /**
+     * Former gate of the ZIP write operations, still honoured: {@code
+     * -Dmcp.js.archive.readonly=false} enabled writing, {@code =true} disabled it.
+     * <p>
+     * Kept because a deployment may still set it. It names the opposite direction ({@code readonly}
+     * versus {@code write}), which is why a configuration that sets both and disagrees is refused
+     * by name instead of being resolved silently.
+     * </p>
      */
     public static final String PROP_READONLY = "mcp.js.archive.readonly";
 
@@ -849,10 +869,21 @@ public class JsArchive {
     }
 
     /**
-     * Returns whether the archive namespace may modify the file system: {@code true} unless
-     * {@value #PROP_READONLY} is set to {@code false} (absent property means read-only).
+     * Resolved state of the ZIP write switch.
      *
-     * @return true if {@code zipCreate}/{@code zipEntryWrite}/{@code zipEntryDelete} are refused
+     * @param enabled whether the ZIP write operations may run
+     * @param problem description of an invalid or contradicting configuration, or {@code null}
+     */
+    private record WriteSwitch(boolean enabled, String problem) {
+    }
+
+    /**
+     * Returns whether the archive namespace may modify the file system: {@code true} unless
+     * {@value #PROP_WRITE} is set to {@code false} (or the legacy {@value #PROP_READONLY} says
+     * read-only).
+     *
+     * @return true if {@code zipCreate}/{@code zipEntryWrite}/{@code zipEntryDelete} may run
+     * @throws JsUserRuntimeException if the configuration is invalid or contradicts itself
      */
     public static boolean isReadOnly() {
         return !isWriteEnabled();
@@ -861,54 +892,140 @@ public class JsArchive {
     /**
      * Counterpart of {@link #isReadOnly()}.
      *
-     * @return true if the ZIP write operations are enabled by configuration
+     * @return true if the ZIP write operations are enabled
+     * @throws JsUserRuntimeException if the configuration is invalid or contradicts itself
      */
     public static boolean isWriteEnabled() {
-        String value = readReadonlyProperty();
-        return value != null && "false".equalsIgnoreCase(value.trim());
+        WriteSwitch writeSwitch = resolveWriteSwitch();
+        if (writeSwitch.problem() != null) {
+            throw new JsUserRuntimeException(writeSwitch.problem());
+        }
+        return writeSwitch.enabled();
     }
 
     /**
-     * Reads the read-only flag.
+     * Whether the ZIP write functions are usable <em>now</em> (enabled and configured
+     * correctly) - the non-throwing form that {@link #help()} and the tool description need.
+     *
+     * @return true if {@code zipCreate}/{@code zipEntryWrite}/{@code zipEntryDelete} may run
      */
-    private static String readReadonlyProperty() {
-        return System.getProperty(PROP_READONLY);
+    public static boolean isWriteAvailable() {
+        WriteSwitch writeSwitch = resolveWriteSwitch();
+        return writeSwitch.problem() == null && writeSwitch.enabled();
     }
 
     /**
-     * Module status for JavaScript: whether writing is enabled and which limits apply.
-     * Cheap, no file is touched.
+     * Resolves {@value #PROP_WRITE} and the legacy {@value #PROP_READONLY} into one state.
+     * <p>
+     * The value is read per call, so no restart is needed for a property that a test or an
+     * embedding changes. An unparsable value and a contradiction between the two properties are
+     * reported by name and value instead of falling back to a default - a switch that silently
+     * means something else is noticed far too late (AGENTS.md, 'Validate configuration
+     * properties strictly').
+     * </p>
+     *
+     * @return the effective state, with {@code problem} set when it cannot be used
+     */
+    private static WriteSwitch resolveWriteSwitch() {
+        String writeValue = System.getProperty(PROP_WRITE);
+        String legacyValue = System.getProperty(PROP_READONLY);
+
+        Boolean fromWrite = null;
+        if (writeValue != null) {
+            fromWrite = flagValue(writeValue);
+            if (fromWrite == null) {
+                return new WriteSwitch(false, "Invalid value of -D" + PROP_WRITE + "='"
+                        + writeValue + "': expected 'true' (ZIP writing enabled) or 'false'"
+                        + " (refused). Reading is never affected. See archive.help().");
+            }
+        }
+        Boolean fromLegacy = null;
+        if (legacyValue != null) {
+            Boolean readonly = flagValue(legacyValue);
+            if (readonly == null) {
+                return new WriteSwitch(false, "Invalid value of -D" + PROP_READONLY + "='"
+                        + legacyValue + "': expected 'false' (writes enabled) or 'true' (read-only)."
+                        + " Prefer -D" + PROP_WRITE + "=true|false. See archive.help().");
+            }
+            fromLegacy = !readonly;
+        }
+        if (fromWrite != null && fromLegacy != null && !fromWrite.equals(fromLegacy)) {
+            return new WriteSwitch(false, "Contradicting configuration: -D" + PROP_WRITE + "='"
+                    + writeValue + "' and -D" + PROP_READONLY + "='" + legacyValue + "' disagree."
+                    + " Set only -D" + PROP_WRITE + " (the legacy property is no longer needed)"
+                    + " or make both say the same. See archive.help().");
+        }
+        if (fromWrite != null) {
+            return new WriteSwitch(fromWrite, null);
+        }
+        if (fromLegacy != null) {
+            return new WriteSwitch(fromLegacy, null);
+        }
+        return new WriteSwitch(true, null);
+    }
+
+    /**
+     * Reads a boolean property value.
+     *
+     * @param value the raw property value, not null
+     * @return {@code TRUE}/{@code FALSE} for "true"/"false" (ignoring case and surrounding
+     *         blanks), {@code null} for anything else
+     */
+    private static Boolean flagValue(String value) {
+        String trimmed = value.trim();
+        if ("true".equalsIgnoreCase(trimmed)) {
+            return Boolean.TRUE;
+        }
+        if ("false".equalsIgnoreCase(trimmed)) {
+            return Boolean.FALSE;
+        }
+        return null;
+    }
+
+    /**
+     * Module status for JavaScript: whether writing is enabled, which limits apply and why a
+     * configuration is refused. Cheap, no file is touched.
      *
      * @return map with {@code readonly}, {@code writeEnabled}, the property names and the limits
      */
     public static Map<String, Object> status() {
-        boolean writeEnabled = isWriteEnabled();
+        WriteSwitch writeSwitch = resolveWriteSwitch();
         Map<String, Object> limits = new LinkedHashMap<>();
         limits.put("maxEntryBytes", MAX_ENTRY_BYTES);
         limits.put("maxZipEntries", MAX_ZIP_ENTRIES);
         limits.put("maxArchiveBytes", MAX_ARCHIVE_BYTES);
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("readonly", !writeEnabled);
-        result.put("writeEnabled", writeEnabled);
-        result.put("property", PROP_READONLY);
-        result.put("propertyValue", readReadonlyProperty());
-        result.put("zipWriteSupported", writeEnabled);
+        result.put("readonly", !writeSwitch.enabled());
+        result.put("writeEnabled", writeSwitch.enabled());
+        result.put("property", PROP_WRITE);
+        result.put("propertyValue", System.getProperty(PROP_WRITE));
+        result.put("legacyProperty", PROP_READONLY);
+        result.put("legacyPropertyValue", System.getProperty(PROP_READONLY));
+        if (writeSwitch.problem() != null) {
+            result.put("configError", writeSwitch.problem());
+        }
+        result.put("zipWriteSupported", writeSwitch.enabled());
         result.put("tarWriteSupported", false);
         result.put("limits", limits);
         return result;
     }
 
     /**
-     * Refuses a write operation while the module is read-only.
+     * Refuses a write operation while the module read-only switch is on.
      * @param usage signature of the rejected operation, for the error message
-     * @throws JsUserRuntimeException always (when the property does not enable writing)
+     * @throws JsUserRuntimeException always (when the configuration refuses writing)
      */
     private static void requireWriteEnabled(String usage) {
-        if (!isWriteEnabled()) {
+        WriteSwitch writeSwitch = resolveWriteSwitch();
+        if (writeSwitch.problem() != null) {
+            throw new JsUserRuntimeException(writeSwitch.problem());
+        }
+        if (!writeSwitch.enabled()) {
             throw new JsUserRuntimeException("archive is read-only: " + usage + " is disabled. "
-                    + "Enable ZIP writing on the server with -D" + PROP_READONLY + "=false and restart. Reading "
-                    + "(zipEntries, zipEntry, tarEntries, tarEntry, gzip, inflate, ...) is unaffected; "
-                    + "tar has no write support at all. See archive.help().");
+                    + "Enable ZIP writing on the server with -D" + PROP_WRITE + "=true (or drop the"
+                    + " -D" + PROP_WRITE + "=false). Reading (zipEntries, zipEntry, tarEntries,"
+                    + " tarEntry, gzip, inflate, ...) is unaffected; tar has no write support at"
+                    + " all. See archive.help().");
         }
     }
 
@@ -972,7 +1089,7 @@ public class JsArchive {
 
     /**
      * Replaces one entry of an existing ZIP archive or appends it if it is not present yet
-     * (upsert; read-only mode: see {@link #isReadOnly()}).
+     * (upsert; see {@link #isReadOnly()}).
      * <p>
      * The archive is rewritten as a whole (temporary file next to the target, verified,
      * then moved atomically). Untouched entries keep name, order, compression method,
@@ -994,6 +1111,31 @@ public class JsArchive {
      */
     public static Map<String, Object> zipEntryWrite(String filePath, String entryName, byte[] data,
             String method, Long mtimeMillis) {
+        return zipEntryWrite(filePath, entryName, data, method, mtimeMillis, false);
+    }
+
+    /**
+     * Replaces one entry of an existing ZIP archive (see
+     * {@link #zipEntryWrite(String, String, byte[], String, Long)}), optionally without the
+     * upsert: {@code mustExist} refuses to add a missing entry.
+     * <p>
+     * Patching a template means replacing a part that is there - an entry name that is not in the
+     * archive is then a typo or a wrong file, and silently adding it would grow the archive the
+     * caller did not intend to change.
+     * </p>
+     * @param filePath    archive path relative to the base directory
+     * @param entryName   entry name to replace (or to add when {@code mustExist} is false)
+     * @param data        new content; {@code null} means empty
+     * @param method      {@code "deflate"} or {@code "store"}; {@code null} keeps the method of
+     *                    the replaced entry and defaults to DEFLATE for a new one
+     * @param mtimeMillis modification time as epoch milliseconds; {@code null} = now
+     * @param mustExist   true: fail (naming similar entry names) instead of adding the entry
+     * @return summary map, see {@link #zipEntryWrite(String, String, byte[], String, Long)}
+     * @throws JsUserRuntimeException if writing is disabled, the archive is missing/invalid, the
+     *         entry is missing although {@code mustExist} is set, or a limit is exceeded
+     */
+    public static Map<String, Object> zipEntryWrite(String filePath, String entryName, byte[] data,
+            String method, Long mtimeMillis, boolean mustExist) {
         requireWriteEnabled("zipEntryWrite(path, name, data[, options])");
         validateEntryName(entryName);
         byte[] payload = data == null ? new byte[0] : data;
@@ -1023,6 +1165,11 @@ public class JsArchive {
                 items.add(copyItem(e));
             }
             if (!found) {
+                if (mustExist) {
+                    throw entryNotFound(entryName, path, all,
+                            "Option 'mustExist: true' replaces an existing entry only - it does not"
+                                    + " add a new one");
+                }
                 items.add(WriteItem.ofNew(entryName, payload, methodToUse, mtimeMillis, null));
             }
             warnAboutExtraFields(all, warnings);
@@ -1134,12 +1281,21 @@ public class JsArchive {
     private static Map<String, Object> writeArchive(ZipFile source, Path target, List<WriteItem> items,
             String archiveComment, Integer level, List<String> warnings) {
         Path dir = target.getParent();
+        if (dir == null) {
+            // Cannot happen for a resolved archive path: every path comes from
+            // JsFileSystem.resolveSafePath, which resolves it against an absolute mount root, so a
+            // file always has a directory above it. Named instead of letting Files.createTempFile
+            // throw a NullPointerException - the message stays usable (the earlier
+            // `if (dir != null)` guard only hid that the next line would fail).
+            throw new JsUserRuntimeException("Cannot write zip archive '"
+                    + JsFileSystem.toRelative(target) + "': the path has no parent directory.");
+        }
         Path tmp = null;
         long uncompressed = 0;
         try {
-            if (dir != null) {
-                Files.createDirectories(dir);
-            }
+            Files.createDirectories(dir);
+            // The temporary file lives next to the target on purpose: only then is the final
+            // move atomic (same file system) and a failure can never leave a partial archive.
             tmp = Files.createTempFile(dir, "." + target.getFileName() + ".", TMP_SUFFIX);
             copyPosixPermissions(target, tmp);
             try (OutputStream fos = new BufferedOutputStream(Files.newOutputStream(tmp));
@@ -1453,6 +1609,20 @@ public class JsArchive {
      * Error for a missing entry name, with similar names to recover from a typo.
      */
     private static JsUserRuntimeException entryNotFound(String entryName, Path path, List<ZipEntry> all) {
+        return entryNotFound(entryName, path, all, null);
+    }
+
+    /**
+     * Error for a missing entry name, with similar names to recover from a typo.
+     *
+     * @param entryName entry name that is not in the archive
+     * @param path      archive path
+     * @param all       entries of the archive
+     * @param context   extra explanation (e.g. why adding was not an option), may be {@code null}
+     * @return the exception to throw
+     */
+    private static JsUserRuntimeException entryNotFound(String entryName, Path path, List<ZipEntry> all,
+            String context) {
         String needle = entryName.toLowerCase(Locale.ROOT);
         List<String> similar = all.stream()
                 .map(ZipEntry::getName)
@@ -1465,9 +1635,13 @@ public class JsArchive {
                 .toList();
         StringBuilder message = new StringBuilder("Entry not found in ")
                 .append(JsFileSystem.toRelative(path)).append(": '").append(entryName)
-                .append("' (the archive has ").append(all.size()).append(" entries)");
+                .append("' (the archive has ").append(all.size())
+                .append(all.size() == 1 ? " entry)" : " entries)");
         if (!similar.isEmpty()) {
             message.append(". Similar names: ").append(String.join(", ", similar));
+        }
+        if (context != null) {
+            message.append(". ").append(context);
         }
         message.append(". List all entries with archive.zipEntries(")
                 .append(JsFileSystem.toRelative(path)).append(")");
@@ -2440,18 +2614,28 @@ public class JsArchive {
 
     /**
      * Returns a help text describing the JS archive API with usage examples.
-     * The ZIP write section reflects the current configuration: while
-     * {@value #PROP_READONLY} is unset (the default) it is reported as disabled and the
-     * write operations refuse to run.
+     * <p>
+     * The write functions appear only when they are usable: while the module is read-only
+     * ({@value #PROP_WRITE}{@code =false} or the legacy {@value #PROP_READONLY}{@code =true}) the
+     * help says so in one sentence and lists only what can be called - a description of refused
+     * functions (and of a switch the caller cannot set) is a retry with nothing learned.
+     * </p>
      * @return help text as a multi-line string
      */
     public static String help() {
-        String writeState = isWriteEnabled()
-                ? "ZIP write - ENABLED via -D" + PROP_READONLY + "=false"
-                : "ZIP write - DISABLED (read-only). Enable on the server with -D" + PROP_READONLY
-                        + "=false and restart";
-        String writeSection = """
-                --- %s ---
+        // The write functions are described only when they can be used. A help text that names a
+        // function the sandbox refuses - and a -D flag the caller cannot set - costs a retry: the
+        // switch is the server operator's decision, not the script's.
+        boolean writeAvailable = isWriteAvailable();
+        String writeState = writeAvailable
+                ? "The ZIP write functions are available; the write section below describes them."
+                        + " A rewrite goes to a temporary file, is verified (entry count + CRC) and"
+                        + " is moved into place atomically."
+                : "This server runs the archive module read-only: zipCreate, zipEntryWrite and"
+                        + " zipEntryDelete are not available here. Reading, gzip/deflate and"
+                        + " archive.status() work as usual.";
+        String writeSection = writeAvailable ? """
+                --- ZIP write (atomic rewrite, verified) ---
                 archive.zipCreate(path, entries[, options])
                                         - Create a new ZIP. entries = [{name, data|text, method?,
                                           mtime?, comment?}]: data is a Uint8Array/number array,
@@ -2462,11 +2646,15 @@ public class JsArchive {
                                         -> {path, created, replaced, entries, archiveBytes,
                                             uncompressedBytes, warnings}
                 archive.zipEntryWrite(path, name, data[, options])
-                                        - Replace one entry, or append it if it is missing (upsert).
-                                          data: Uint8Array, string (UTF-8) or null/omitted for
-                                          empty. options: {method: 'deflate'|'store' (default: the
-                                          method of the replaced entry), mtime (epoch millis, ISO
-                                          string or Date), encoding (for text)}.
+                                        - Replace one entry. data: Uint8Array, string (UTF-8) or
+                                          null/omitted for empty. options: {method: 'deflate'|'store'
+                                          (default: the method of the replaced entry), mtime (epoch
+                                          millis, ISO string or Date), encoding (for text),
+                                          mustExist: false}.
+                                          A missing name is APPENDED unless mustExist is true, which
+                                          refuses to add and lists the similar names instead - the
+                                          right mode for patching a template (an xlsx part, a
+                                          resource in a jar) that must not grow.
                                           The whole archive is rewritten: name, order, method,
                                           timestamp and comment of every other entry are kept, as
                                           is the archive comment. Writing goes to a temporary file,
@@ -2485,9 +2673,24 @@ public class JsArchive {
                                           names - never a silent no-op.
                                         -> {path, action: 'deleted', name, deleted, entriesBefore,
                                             entriesAfter, warnings}
-                archive.status()        - {readonly, writeEnabled, property, propertyValue, limits}
+                Errors: a missing entry with mustExist -> "Entry not found in ..." plus similar
+                names; an entry above the size limit, more than the entry limit or too many
+                uncompressed bytes -> a message naming the limit and its value.
 
-                """.formatted(writeState);
+                """ : "";
+        // The write example travels with the write section: without the functions it would
+        // describe calls that this server refuses.
+        String writeExample = writeAvailable ? """
+
+                    // Patch a single entry of an existing archive, e.g. an OOXML part of a
+                    // workbook or a resource inside a jar. {mustExist: true} makes a name that is
+                    // not in the archive an error instead of a new entry.
+                    var s = archive.zipEntry("book.xlsx", "xl/sharedStrings.xml");
+                    var t = new TextDecoder().decode(s).replace('Sales', 'Revenue');
+                    archive.zipEntryWrite("book.xlsx", "xl/sharedStrings.xml", t, {mustExist: true});
+                    archive.zipCreate("fixtures/empty.zip", []);
+                    archive.zipEntryDelete("app.jar", "old/Stale.class");
+                """ : "";
         return """
                 JS Archive API (namespace 'archive')
                 ====================================
@@ -2500,7 +2703,7 @@ public class JsArchive {
                 the base, no symbolic links leaving the base). Reading never extracts entries to
                 disk (archive-internal path traversal cannot touch the file system); to persist
                 extracted bytes use fs.writeBytes(path, data). Modifying operations exist for ZIP
-                only and are disabled by default - see the write section and archive.status().
+                only.
 
                 --- ZIP (.jar/.war/.ear) ---
                 archive.zipEntries(source)            - List all entries as
@@ -2535,6 +2738,7 @@ public class JsArchive {
                 The same '#' syntax addresses entries in search.* (displayPath) and xml.* sources.
 
                 """
+                + writeState + "\n"
                 + writeSection
                 + """
                 --- tar (ustar / GNU / basic POSIX pax; read-only) ---
@@ -2575,7 +2779,8 @@ public class JsArchive {
 
                 --- Help ---
                 archive.help()                        - This help text.
-                archive.status()                      - Current read-only state and limits.
+                archive.status()                      - Current write state (readonly, writeEnabled,
+                                                         property, configError) and the limits.
 
                 Examples:
                     var warNames = archive.zipEntries("app.war").map(e => e.name);
@@ -2593,14 +2798,6 @@ public class JsArchive {
                     var one  = archive.entry("app.ear#admin.war#WEB-INF/lib/util.jar#"
                                         + "com/example/Util.class");         // one call, any depth
                     javap.disassemble(one, "bytecode", "Util.bytecode.txt"); // straight to javap
-
-                    // Writing (requires -D%s=false): patch a single entry of an existing
-                    // archive, e.g. an OOXML part of a workbook or a resource inside a jar.
-                    var s = archive.zipEntry("book.xlsx", "xl/sharedStrings.xml");
-                    var t = new TextDecoder().decode(s).replace('Sales', 'Revenue');
-                    archive.zipEntryWrite("book.xlsx", "xl/sharedStrings.xml", t);
-                    archive.zipCreate("fixtures/empty.zip", []);
-                    archive.zipEntryDelete("app.jar", "old/Stale.class");
-                """.formatted(PROP_READONLY);
+                """ + writeExample;
     }
 }
