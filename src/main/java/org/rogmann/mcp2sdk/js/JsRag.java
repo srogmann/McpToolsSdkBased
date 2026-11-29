@@ -65,7 +65,8 @@ public final class JsRag {
                       [{topic, name, description, model, dimension, chunks, metadata}]
 
                   rag.topics()
-                      distinct topics, e.g. ["Java", "News"]
+                      distinct topics, e.g. ["Java", "News"]; a writable array, so sort() works
+                      in place
 
                   rag.status()
                       {enabled, embeddingModelConfigured, limits, sources}

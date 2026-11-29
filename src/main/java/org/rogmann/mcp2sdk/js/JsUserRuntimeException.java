@@ -15,7 +15,7 @@ import java.io.Serial;
  */
 public class JsUserRuntimeException extends RuntimeException implements JsErrorCode {
     @Serial
-    private static final long serialVersionUID = 20261122L;
+    private static final long serialVersionUID = 20260905L;
 
     /** The stable code of this error, or null for an unclassified user error. */
     private final String code;

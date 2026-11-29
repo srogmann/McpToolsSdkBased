@@ -1,7 +1,6 @@
 package org.rogmann.mcp2sdk.js;
 
 import org.graalvm.polyglot.Value;
-import org.graalvm.polyglot.proxy.ProxyArray;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
@@ -151,9 +150,9 @@ public class JsFileSystemBridge implements JsModuleInterface {
             // Same content, one entry per line: a caller who wants to map/filter/join lines does
             // not have to split the string (and does not have to know that it is one).
             if (text.isEmpty()) {
-                return createStringProxyArray(List.of());
+                return GraalProxies.toWritableProxyArray(List.of());
             }
-            return createStringProxyArray(List.of(text.split("\n", -1)));
+            return GraalProxies.toWritableProxyArray(List.of(text.split("\n", -1)));
         });
 
         methods.put("createLineReader", (ProxyExecutable) args -> {
@@ -225,14 +224,20 @@ public class JsFileSystemBridge implements JsModuleInterface {
         methods.put("readdir", (ProxyExecutable) args -> {
             String dir = args.length > 0 && !args[0].isNull() ? args[0].asString() : ".";
             List<String> names = JsFileSystem.readdir(dir);
-            return createStringProxyArray(names);
+            return GraalProxies.toWritableProxyArray(names);
         });
 
         methods.put("listFiles", (ProxyExecutable) args -> {
             String dir = args.length > 0 && !args[0].isNull() ? args[0].asString() : ".";
             List<String> paths = JsFileSystem.listFiles(dir);
-            return createStringProxyArray(paths);
+            return GraalProxies.toWritableProxyArray(paths);
         });
+
+        // The name callers try first when they want "what is in this directory": an alias of
+        // readdir (entry NAMES). An LLM wrote fs.list("src"), got "Unknown identifier: list" and
+        // was then offered 'm2.list' and 'image.line' from other modules - the intuitive name is
+        // now simply taken, and fs.help() says which of the two listings it is.
+        methods.put("list", methods.get("readdir"));
 
         methods.put("stat", (ProxyExecutable) args -> {
             requireArgs(args, 1, "stat(path)");
@@ -335,38 +340,6 @@ public class JsFileSystemBridge implements JsModuleInterface {
         methods.put("copyFileSync", methods.get("copyFile"));
 
         return ProxyObject.fromMap(methods);
-    }
-
-    /**
-     * Creates a mutable {@link ProxyArray} backed by a list of strings.
-     * <p>
-     * Unlike {@link ProxyArray#fromArray(Object[])} with a typed {@code String[]},
-     * this proxy converts values written back from JavaScript (e.g. during an
-     * in-place {@code sort()}) into Java strings before storing them. This avoids
-     * {@code ArrayStoreException: org.graalvm.polyglot.Value}, which GraalVM threw
-     * when it tried to write a polyglot value into the typed {@code String[]}.
-     * </p>
-     * @param values list of strings to expose
-     * @return mutable ProxyArray whose elements are plain Java strings
-     */
-    private static ProxyArray createStringProxyArray(List<String> values) {
-        Object[] data = values.toArray();
-        return new ProxyArray() {
-            @Override
-            public Object get(long index) {
-                return data[(int) index];
-            }
-
-            @Override
-            public void set(long index, Value value) {
-                data[(int) index] = toStringValue(value);
-            }
-
-            @Override
-            public long getSize() {
-                return data.length;
-            }
-        };
     }
 
     /**

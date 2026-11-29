@@ -64,7 +64,8 @@ public class JsRagBridge implements JsModuleInterface {
         methods.put("sources", (ProxyExecutable) args ->
                 GraalProxies.toProxyArray(JsRag.sources()));
         methods.put("topics", (ProxyExecutable) args ->
-                GraalProxies.toProxyArray(JsRag.topics()));
+                // Writable, fixed-size: the topic names are a short string list a caller sorts.
+                GraalProxies.toWritableProxyArray(JsRag.topics()));
         methods.put("status", (ProxyExecutable) args ->
                 GraalProxies.toProxyObject(JsRag.status()));
 

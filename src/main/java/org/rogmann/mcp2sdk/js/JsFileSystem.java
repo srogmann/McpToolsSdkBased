@@ -2281,6 +2281,11 @@ public class JsFileSystem {
                                                              fs call as they are; the two differ only
                                                              in the prefix (use readdir for names, for
                                                              example to build a table).
+                fs.list(path)                             - Alias of fs.readdir(path) - the name
+                                                             callers try first ("what is in this
+                                                             directory"). It lists NAMES; use
+                                                             fs.listFiles(path) when you want paths
+                                                             that can be passed on as they are.
                 fs.stat(path)                             - {name, path, size, isFile, isDirectory,
                                                              isSymbolicLink, lastModified, created}
                 fs.exists(path)                           - true if the path exists.

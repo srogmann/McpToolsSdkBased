@@ -266,7 +266,8 @@ public class JsImageBridge implements JsModuleInterface {
         });
 
         methods.put("fonts", (ProxyExecutable) args ->
-                GraalProxies.toProxyArray(box.fonts()));
+                // Writable, fixed-size: a caller sorts/filters the font list in place.
+                GraalProxies.toWritableProxyArray(box.fonts()));
 
         methods.put("fromRaw", (ProxyExecutable) args -> {
             requireArgs(args, 1, "fromRaw({samples, width, height, colorSpace,"

@@ -3,7 +3,6 @@ package org.rogmann.mcp2sdk.js;
 import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
-import org.graalvm.polyglot.proxy.ProxyArray;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
@@ -129,7 +128,8 @@ public class JsSearchBridge implements JsModuleInterface {
             requireArgs(args, 2, "files(pattern, target[, options])");
             Map<String, Object> options = toOptionMap(re, args, 2);
             JsSearch.SearchPattern pattern = toPattern(re, factory, args[0]);
-            return createStringProxyArray(JsSearch.files(pattern, toTarget(args[1]), options));
+            return GraalProxies.toWritableProxyArray(
+                    JsSearch.files(pattern, toTarget(args[1]), options));
         });
 
         // Hex is never guessed: a string that looks like hex is still regex source in grep(),
@@ -742,32 +742,6 @@ public class JsSearchBridge implements JsModuleInterface {
     // ========================================================================
     // Result and misc helpers
     // ========================================================================
-
-    /**
-     * Creates a mutable {@link ProxyArray} backed by a list of strings, so that scripts may
-     * sort or filter the returned array in place just like a plain JavaScript array.
-     */
-    private static ProxyArray createStringProxyArray(List<String> values) {
-        Object[] data = values.toArray();
-        return new ProxyArray() {
-            @Override
-            public Object get(long index) {
-                return index >= 0 && index < data.length ? data[(int) index] : null;
-            }
-
-            @Override
-            public void set(long index, Value value) {
-                if (index >= 0 && index < data.length) {
-                    data[(int) index] = value == null || value.isNull() ? null : value.asString();
-                }
-            }
-
-            @Override
-            public long getSize() {
-                return data.length;
-            }
-        };
-    }
 
     /** Throws an IllegalArgumentException with a usage hint if too few arguments are given. */
     private static void requireArgs(Value[] args, int min, String signature) {
