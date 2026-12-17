@@ -38,6 +38,15 @@ import java.util.Set;
  * promise: no more than {@code maxEntries} lines per level, nothing below {@code minChars} unless
  * it is a heading, and never more than one line per wrapper.
  * </p>
+ *
+ * <h3>Two views, one measurement</h3>
+ * <p>
+ * By default the outline is the page a reader sees: a hidden container is no content, and its text
+ * counts zero. {@code {hidden: true}} prints the second view - the same tree, plus the hidden
+ * containers as their own lines, measured with {@link HtmlAnalysis#textIncludingHidden(Element)}
+ * instead of the page text. The statistics block above the tree stays the visible page in both
+ * cases: the option answers "what is in the dialog skeletons", it does not correct the report.
+ * </p>
  */
 public final class HtmlOutline {
 
@@ -50,11 +59,11 @@ public final class HtmlOutline {
 
     /** Options of one outline. */
     public record Options(int depth, int minChars, int maxEntries, int samples, boolean lines,
-            boolean hideNoise, boolean fingerprint, String under, int maxHeadings) {
+            boolean hideNoise, boolean fingerprint, String under, int maxHeadings, boolean hidden) {
 
         /** The defaults: three levels, 200 characters, 40 lines per level, three samples. */
         public static Options defaults() {
-            return new Options(3, 200, 40, 3, false, false, true, null, 12);
+            return new Options(3, 200, 40, 3, false, false, true, null, 12, false);
         }
     }
 
@@ -69,6 +78,7 @@ public final class HtmlOutline {
         private int chars;
         private int line;
         private boolean noise;
+        private boolean hidden;
         private final List<Entry> children = new ArrayList<>();
         private int omitted;
         private String omittedTag = "";
@@ -106,13 +116,15 @@ public final class HtmlOutline {
 
     private Entry build(Element element, int depth) {
         // the wrapper chain is one node for a reader: the line shows what is behind it
-        Element target = (depth < options.depth()) ? analysis.collapse(element) : element;
+        Element target = (depth < options.depth())
+                ? analysis.collapse(element, options.hidden()) : element;
         Entry entry = new Entry();
         entry.element = target;
         entry.ref = HtmlRefs.ref(target);
         entry.tag = HtmlNodes.tag(target);
-        entry.chars = analysis.text(target);
-        entry.kind = HtmlNodes.kind(target, entry.chars, analysis.linkChars(target));
+        entry.chars = chars(target);
+        entry.kind = HtmlNodes.kind(target, entry.chars, linkChars(target));
+        entry.hidden = HtmlNodes.hidden(target);
         boolean isMain = analysis.main() != null && analysis.main().element() == target;
         entry.noise = !isMain && NOISE_KINDS.contains(entry.kind);
         entry.fp = options.fingerprint() ? HtmlRefs.fingerprint(target) : "";
@@ -124,6 +136,23 @@ public final class HtmlOutline {
             addHeadingsAtDepth(entry, target);
         }
         return entry;
+    }
+
+    /**
+     * The text measurement this outline reports: the page text, or - with {@code {hidden: true}} -
+     * the text a reader would see if the hidden containers were shown.
+     *
+     * @param element the element
+     * @return the length in characters
+     */
+    private int chars(Element element) {
+        return options.hidden() ? analysis.textIncludingHidden(element) : analysis.text(element);
+    }
+
+    /** The link-text measurement that belongs to {@link #chars(Element)}. */
+    private int linkChars(Element element) {
+        return options.hidden() ? analysis.linkCharsIncludingHidden(element)
+                : analysis.linkChars(element);
     }
 
     private void fillHead(Entry entry, Element element) {
@@ -139,12 +168,12 @@ public final class HtmlOutline {
     }
 
     private void addChildren(Entry entry, Element element, int depth) {
-        Element collapsed = analysis.collapse(element);
+        Element collapsed = analysis.collapse(element, options.hidden());
         List<Element> candidates = new ArrayList<>();
         int dropped = 0;
-        for (Element child : HtmlNodes.contentChildren(collapsed)) {
+        for (Element child : HtmlNodes.contentChildren(collapsed, options.hidden())) {
             boolean heading = HtmlNodes.heading(child);
-            int chars = analysis.text(child);
+            int chars = chars(child);
             if (!heading && chars <= 0) {
                 continue;
             }
@@ -187,7 +216,10 @@ public final class HtmlOutline {
         // one traversal by the selector: a breadth-first walk needs a scan budget, and a chat or
         // application DOM is deep and wide enough to exhaust it long before the first heading
         for (Element heading : element.select("h1, h2, h3, h4, h5, h6")) {
-            if (HtmlNodes.hidden(heading) || HtmlNodes.normalize(heading.text()).isEmpty()) {
+            if (!options.hidden() && HtmlNodes.hidden(heading)) {
+                continue;
+            }
+            if (HtmlNodes.normalize(heading.text()).isEmpty()) {
                 continue;
             }
             if (headings.size() >= options.maxHeadings()) {
@@ -258,6 +290,10 @@ public final class HtmlOutline {
         StringBuilder sb = new StringBuilder(analysis.toText());
         sb.append("\n\noutline  depth=").append(options.depth()).append(" minChars=")
                 .append(options.minChars()).append(" maxEntries=").append(options.maxEntries());
+        if (options.hidden()) {
+            sb.append("  (hidden containers listed: their text is what a reader would see if"
+                    + " they were shown, it is not part of the page text above)");
+        }
         if (options.lines()) {
             sb.append("  (lines printed; check maxLine above before using them)");
         }
@@ -268,6 +304,13 @@ public final class HtmlOutline {
         } else {
             for (Entry child : root.children) {
                 appendEntry(sb, child, 0);
+            }
+            if (root.subOmitted > 0) {
+                // the root's own line is not printed, so its count of dropped children has to be
+                // printed here - with its own wording, so it is not mistaken for a child's note
+                sb.append("  + ").append(root.subOmitted)
+                        .append(" small top-level elements below ").append(options.minChars())
+                        .append(" chars not listed\n");
             }
         }
         String hint = readHint();
@@ -316,6 +359,7 @@ public final class HtmlOutline {
         map.put("depth", options.depth());
         map.put("minChars", options.minChars());
         map.put("maxEntries", options.maxEntries());
+        map.put("hidden", options.hidden());
         map.put("root", entryMap(root));
         map.put("hint", readHint());
         return map;
@@ -333,6 +377,9 @@ public final class HtmlOutline {
         }
         if (entry.line > 0) {
             map.put("line", entry.line);
+        }
+        if (entry.hidden) {
+            map.put("hidden", true);
         }
         if (entry.subOmitted > 0) {
             map.put("smallOmitted", entry.subOmitted);
@@ -367,6 +414,9 @@ public final class HtmlOutline {
         }
         if (options.lines() && entry.line > 0) {
             sb.append("  line ").append(entry.line);
+        }
+        if (entry.hidden) {
+            sb.append("  [hidden]");
         }
         if (entry.noise) {
             sb.append("  [noise]");

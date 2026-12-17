@@ -278,21 +278,33 @@ public final class HtmlDocument {
     /**
      * Reads a 1-based, inclusive line range of the source.
      *
-     * @param from first line
-     * @param to   last line
+     * <p>
+     * With {@code numbered} every line is prefixed by its line number, right-aligned to the width
+     * of the last line of the range. The number is what makes the result usable: a caller who
+     * reads lines of a 32 kB script has to jump, and counting the lines himself is exactly the
+     * work the number saves. The prefix can be switched off for output that is copied verbatim.
+     * </p>
+     *
+     * @param from     first line
+     * @param to       last line
+     * @param numbered true to prefix every line with its number
      * @return the lines joined with {@code \n}
      */
-    public String sourceLines(int from, int to) {
+    public String sourceLines(int from, int to, boolean numbered) {
         List<Integer> starts = lineStarts();
         int first = Math.max(1, from);
         int last = Math.min(starts.size(), to);
         if (first > last) {
             return "";
         }
+        int width = String.valueOf(last).length();
         StringBuilder sb = new StringBuilder();
         for (int line = first; line <= last; line++) {
             if (!sb.isEmpty()) {
                 sb.append('\n');
+            }
+            if (numbered) {
+                sb.append(String.format(Locale.ROOT, "%" + width + "d  ", line));
             }
             sb.append(source, starts.get(line - 1), starts.get(line - 1) + lineLength(line - 1));
         }

@@ -44,12 +44,22 @@ public final class HtmlMarkdown {
             "img", "kbd", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup",
             "time", "u", "var", "wbr", "del", "ins", "font", "big", "tt", "strike");
 
-    /** Options of one conversion. */
-    public record Options(boolean keepLinks, boolean keepImages, String baseUrl, int maxChars) {
+    /**
+     * Options of one conversion.
+     *
+     * @param keepLinks     true to keep links as {@code [text](url)}
+     * @param keepImages    true to keep images as {@code ![alt](src)}
+     * @param baseUrl       base for relative targets, or {@code null}
+     * @param maxChars      ceiling of the result (not used by the renderer itself)
+     * @param includeHidden true to render hidden subtrees - the second measurement
+     *                      ({@code html.read(…, {hidden: true})}), never the default
+     */
+    public record Options(boolean keepLinks, boolean keepImages, String baseUrl, int maxChars,
+            boolean includeHidden) {
 
-        /** The defaults: links and images kept, no base, no ceiling. */
+        /** The defaults: links and images kept, no base, no ceiling, hidden dropped. */
         public static Options defaults() {
-            return new Options(true, true, null, Integer.MAX_VALUE);
+            return new Options(true, true, null, Integer.MAX_VALUE, false);
         }
     }
 
@@ -97,11 +107,57 @@ public final class HtmlMarkdown {
     /**
      * Plain text of an element: the text flow without Markdown markup, structure lost on purpose.
      *
-     * @param root the element
+     * <p>
+     * The visibility rules are the ones of this module: hidden subtrees are no page text. They are
+     * included only when the caller asks for the second view ({@code {hidden: true}}) - which is
+     * also what makes the two {@code as} modes agree: before, {@code as: 'text'} returned the text
+     * of a hidden container while {@code as: 'markdown'} returned nothing for the same node.
+     * </p>
+     *
+     * @param root          the element
+     * @param includeHidden true to read the document as if the hidden containers were shown
      * @return the normalized text
      */
-    public static String text(Element root) {
-        return (root == null) ? "" : HtmlNodes.normalize(root.text());
+    public static String text(Element root, boolean includeHidden) {
+        if (root == null) {
+            return "";
+        }
+        if (includeHidden) {
+            return HtmlNodes.normalize(root.text());
+        }
+        StringBuilder sb = new StringBuilder();
+        appendText(root, sb);
+        return HtmlNodes.normalize(sb.toString());
+    }
+
+    /**
+     * Appends the text of a node and its subtree, skipping machinery and hidden subtrees.
+     *
+     * @param node the node
+     * @param sb   the buffer
+     */
+    private static void appendText(Node node, StringBuilder sb) {
+        if (node instanceof TextNode textNode) {
+            sb.append(textNode.getWholeText());
+            return;
+        }
+        if (!(node instanceof Element element)) {
+            return;
+        }
+        if (HtmlNodes.ignored(element) || HtmlNodes.hidden(element)) {
+            return;
+        }
+        // a block separates the words before and after it; the normalizer collapses the spaces
+        boolean block = HtmlNodes.block(element) || HtmlNodes.heading(element);
+        if (block) {
+            sb.append(' ');
+        }
+        for (Node child : element.childNodes()) {
+            appendText(child, sb);
+        }
+        if (block) {
+            sb.append(' ');
+        }
     }
 
     // ========================================================================
@@ -121,8 +177,25 @@ public final class HtmlMarkdown {
         }
     }
 
+    /**
+     * True when an element is to be skipped because it is hidden - which depends on the option.
+     *
+     * <p>
+     * The default render is the page a reader sees, so a hidden subtree is dropped;
+     * {@code {hidden: true}} renders what is in the HTML. One predicate for the four places that
+     * ask ({@code block}, list items, the block-child probe, inline content), so the two views
+     * cannot drift apart.
+     * </p>
+     *
+     * @param element the element
+     * @return true if the element is hidden and hidden content was not asked for
+     */
+    private boolean hidden(Element element) {
+        return !options.includeHidden() && HtmlNodes.hidden(element);
+    }
+
     private void block(Element element) {
-        if (HtmlNodes.ignored(element) || HtmlNodes.hidden(element)) {
+        if (HtmlNodes.ignored(element) || hidden(element)) {
             return;
         }
         String tag = HtmlNodes.tag(element);
@@ -234,7 +307,7 @@ public final class HtmlMarkdown {
     private void list(Element list, String indent, boolean ordered) {
         int index = 1;
         for (Element item : list.children()) {
-            if (!"li".equals(HtmlNodes.tag(item)) || HtmlNodes.hidden(item)) {
+            if (!"li".equals(HtmlNodes.tag(item)) || hidden(item)) {
                 continue;
             }
             List<Element> nested = new ArrayList<>();
@@ -341,7 +414,7 @@ public final class HtmlMarkdown {
 
     private boolean hasBlockChild(Element element) {
         for (Element child : element.children()) {
-            if (HtmlNodes.ignored(child) || HtmlNodes.hidden(child)) {
+            if (HtmlNodes.ignored(child) || hidden(child)) {
                 continue;
             }
             if (HtmlNodes.block(child) || HtmlNodes.heading(child) || "table".equals(
@@ -379,7 +452,7 @@ public final class HtmlMarkdown {
         if (!(node instanceof Element element)) {
             return "";
         }
-        if (HtmlNodes.ignored(element) || HtmlNodes.hidden(element)) {
+        if (HtmlNodes.ignored(element) || hidden(element)) {
             return "";
         }
         String tag = HtmlNodes.tag(element);

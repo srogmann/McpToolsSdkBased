@@ -58,7 +58,14 @@ public final class HtmlNodes {
     }
 
     /**
-     * True for elements that are rendered (and, with {@code hidden:true}, still counted).
+     * True for elements hidden by HTML or CSS: {@code hidden}, {@code aria-hidden="true"},
+     * {@code display:none} or {@code visibility:hidden}.
+     *
+     * <p>
+     * A hidden subtree is no page text: the measurement reports its size and what it contains
+     * ({@code HtmlAnalysis.hiddenText()}, {@code hiddenForms()}, {@code hiddenFields()}), but it
+     * never counts as content of the document.
+     * </p>
      *
      * @param element the element
      * @return true if the element is hidden by HTML or CSS
@@ -416,11 +423,27 @@ public final class HtmlNodes {
      * @return the visible element children
      */
     public static List<Element> contentChildren(Element element) {
+        return contentChildren(element, false);
+    }
+
+    /**
+     * Element children that carry content; machinery is always removed.
+     *
+     * @param element       the parent
+     * @param includeHidden true to keep hidden children (the caller measures them itself then -
+     *                      {@code HtmlAnalysis.text()} still reports them as 0)
+     * @return the element children
+     */
+    public static List<Element> contentChildren(Element element, boolean includeHidden) {
         List<Element> children = new ArrayList<>();
         for (Element child : element.children()) {
-            if (!ignored(child) && !hidden(child)) {
-                children.add(child);
+            if (ignored(child)) {
+                continue;
             }
+            if (!includeHidden && hidden(child)) {
+                continue;
+            }
+            children.add(child);
         }
         return children;
     }

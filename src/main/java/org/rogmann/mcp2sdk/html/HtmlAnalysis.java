@@ -81,8 +81,9 @@ public final class HtmlAnalysis {
 
     /**
      * Fewest characters of text that make a page a document to read. Below that it is a picture, an
-     * animation or a shell that a script fills - and calling that "mixed" would send a reader into
-     * a page that has nothing to read.
+     * animation or a page that never had text - and calling that "mixed" would send a reader into
+     * a page that has nothing to read. A page above that line that *shows* a placeholder and
+     * carries the machinery to fill it is the {@code shell} kind, not {@code empty}.
      */
     private static final int MIN_TEXT_FOR_KIND = 20;
 
@@ -93,6 +94,26 @@ public final class HtmlAnalysis {
      * with room on both sides.
      */
     private static final double LINK_INDEX_SHARE = 0.6;
+
+    /**
+     * Fewest characters of prose (text in {@code <p>} that is not link text) that make a page a
+     * document of its own. One paragraph, not one sentence: a page with 35 characters of
+     * placeholder text measured 35 % prose and was reported as an article - the share of a tiny
+     * amount is still a tiny amount. Used from both sides: below it a page is no article by its
+     * prose (and a page with machinery that fills it is a {@code shell}), above it the share
+     * decides.
+     */
+    private static final int MIN_PROSE_FOR_DOCUMENT = 200;
+
+    /**
+     * Largest text of the main region that may still be a shell: a page that shows a placeholder
+     * and renders its content from a script.
+     */
+    private static final int MAX_TEXT_FOR_SHELL = 1000;
+
+    /** Smallest amount of text in hidden containers that makes a page a shell (dialog
+     *  skeletons). */
+    private static final int MIN_HIDDEN_FOR_SHELL = 200;
 
     /** A region of the page: a content-bearing element at the top of the collapsed tree. */
     public record Region(Element element, String ref, String kind, int chars, double share,
@@ -107,6 +128,8 @@ public final class HtmlAnalysis {
     private final HtmlDocument document;
     private final IdentityHashMap<Element, Integer> textMemo = new IdentityHashMap<>();
     private final IdentityHashMap<Element, Integer> linkMemo = new IdentityHashMap<>();
+    private final IdentityHashMap<Element, Integer> hiddenTextMemo = new IdentityHashMap<>();
+    private final IdentityHashMap<Element, Integer> hiddenLinkMemo = new IdentityHashMap<>();
     private final IdentityHashMap<Element, String> ownerMemo = new IdentityHashMap<>();
     private final IdentityHashMap<Element, Integer> maxLinkMemo = new IdentityHashMap<>();
 
@@ -120,14 +143,19 @@ public final class HtmlAnalysis {
     private int imagesWithAlt;
     private int scripts;
     private int styles;
+    private int stylesheets;
     private int templates;
     private int iframes;
     private int tables;
     private int preBlocks;
     private int forms;
+    /** Visible form controls: {@code input}, {@code select}, {@code textarea} (no hidden input). */
     private int fields;
     private int hiddenElements;
     private int hiddenText;
+    private int hiddenForms;
+    private int hiddenFields;
+    private int hiddenHeadings;
     private int headings;
     private int h1Count;
     private int teasers;
@@ -171,6 +199,7 @@ public final class HtmlAnalysis {
             textByType.put(type, 0);
         }
         walk(body);
+        measureHeadMachinery(dom);
         measureLinks(dom);
         measureRegions();
         measureKind();
@@ -204,7 +233,8 @@ public final class HtmlAnalysis {
             case "table" -> tables++;
             case "pre" -> preBlocks++;
             case "form" -> forms++;
-            case "input", "select", "textarea" -> fields++;
+            // form controls never arrive here: they are machinery, and walk() stops at them (they
+            // are counted in the loop below, where the machinery of a parent is counted)
             default -> {
                 // counted above
             }
@@ -228,6 +258,17 @@ public final class HtmlAnalysis {
             if (HtmlNodes.ignored(child)) {
                 String childTag = HtmlNodes.tag(child);
                 switch (childTag) {
+                    // form controls are machinery for the text, but they are what a form page is
+                    // made of - and they were never counted: the walk skipped them as ignored, so
+                    // "form 1 (0 fields)" was reported for a form with four visible fields and the
+                    // 'form' kind (>= 5 fields) could never fire.
+                    case "input" -> {
+                        // a hidden input is a token, not a field the page shows
+                        if (!"hidden".equalsIgnoreCase(child.attr("type"))) {
+                            fields++;
+                        }
+                    }
+                    case "select", "textarea" -> fields++;
                     case "script" -> scripts++;
                     case "style" -> styles++;
                     case "template" -> templates++;
@@ -240,10 +281,94 @@ public final class HtmlAnalysis {
             }
             if (HtmlNodes.hidden(child)) {
                 hiddenElements++;
-                hiddenText += HtmlNodes.ownTextChars(child);
+                hiddenText += textIncludingHidden(child);
+                countHiddenContent(child);
                 continue;
             }
             walk(child);
+        }
+    }
+
+    /**
+     * Counts the machinery of the {@code <head>}: scripts, style sheets and the rest.
+     *
+     * <p>
+     * The walk starts at the body because the head carries no page text - but the machinery line is
+     * read as "how much of this file is machinery", and a page whose scripts all sit in the head
+     * reported {@code script 0}. The statistics then even printed "no readable text (0 scripts)"
+     * for a shell that boots itself from three files. The head is counted here, separately, so that
+     * the text measurement stays untouched: no head text is attributed, no head element counts as
+     * a content element.
+     * </p>
+     *
+     * @param dom the parsed document
+     */
+    private void measureHeadMachinery(Document dom) {
+        Element head = dom.selectFirst("head");
+        if (head == null) {
+            return;
+        }
+        for (Element element : head.select("script, style, template, iframe, link")) {
+            switch (HtmlNodes.tag(element)) {
+                case "script" -> scripts++;
+                case "style" -> styles++;
+                case "template" -> templates++;
+                case "iframe" -> iframes++;
+                case "link" -> {
+                    if (stylesheet(element)) {
+                        stylesheets++;
+                    }
+                }
+                default -> {
+                    // not machinery
+                }
+            }
+        }
+    }
+
+    /**
+     * True for a {@code <link>} that loads a style sheet ({@code rel} holds several tokens).
+     *
+     * @param element the element
+     * @return true if the link is a style sheet
+     */
+    private static boolean stylesheet(Element element) {
+        for (String token : element.attr("rel").toLowerCase(Locale.ROOT).split("\\s+")) {
+            if ("stylesheet".equals(token)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Counts what a hidden container holds: forms, their fields, and headings.
+     *
+     * <p>
+     * The counts are separate from {@link #forms}/{@link #fields}/{@link #headings} on purpose. An
+     * application shell keeps the form skeletons of its dialogs in hidden containers, so "form 0
+     * (0 fields)" was a true statement about the visible page and a false one about the document -
+     * and the kind rules must keep reading the visible page, otherwise a hidden search dialog turns
+     * a shell into a {@code form} page. The hidden counts are reported next to the visible ones, so
+     * the number that surprises a reader also explains itself.
+     * </p>
+     *
+     * @param hidden the hidden element
+     */
+    private void countHiddenContent(Element hidden) {
+        for (Element element : hidden.select("form, input, select, textarea, h1, h2, h3, h4, h5,"
+                + " h6")) {
+            switch (HtmlNodes.tag(element)) {
+                case "form" -> hiddenForms++;
+                case "input" -> {
+                    // the same rule as for the visible fields: a hidden input is a token
+                    if (!"hidden".equalsIgnoreCase(element.attr("type"))) {
+                        hiddenFields++;
+                    }
+                }
+                case "select", "textarea" -> hiddenFields++;
+                default -> hiddenHeadings++;
+            }
         }
     }
 
@@ -343,12 +468,24 @@ public final class HtmlAnalysis {
      * @return the deepest element of the chain that carries at least 95 % of the text
      */
     public Element collapse(Element element) {
+        return collapse(element, false);
+    }
+
+    /**
+     * The same collapse, either over the visible page or over the page as it would read with its
+     * hidden containers shown.
+     *
+     * @param element       the element to collapse
+     * @param includeHidden true to collapse hidden wrapper chains too ({@code {hidden: true}})
+     * @return the deepest element of the chain that carries at least 95 % of the text
+     */
+    public Element collapse(Element element, boolean includeHidden) {
         Element current = element;
         for (int guard = 0; guard < 100; guard++) {
             Element only = null;
             int meaningful = 0;
-            for (Element child : HtmlNodes.contentChildren(current)) {
-                if (text(child) <= 0) {
+            for (Element child : HtmlNodes.contentChildren(current, includeHidden)) {
+                if (measured(child, includeHidden) <= 0) {
                     continue;
                 }
                 meaningful++;
@@ -360,12 +497,18 @@ public final class HtmlAnalysis {
             if (meaningful != 1 || only == null) {
                 return current;
             }
-            if ((long) text(only) * 100L < (long) text(current) * 95L) {
+            if ((long) measured(only, includeHidden) * 100L
+                    < (long) measured(current, includeHidden) * 95L) {
                 return current;
             }
             current = only;
         }
         return current;
+    }
+
+    /** The text measurement a caller asked for: the page text, or the text with hidden shown. */
+    private int measured(Element element, boolean includeHidden) {
+        return includeHidden ? textIncludingHidden(element) : text(element);
     }
 
     /**
@@ -602,12 +745,23 @@ public final class HtmlAnalysis {
         boolean docs = !index && headings >= 2 && provenAnchors >= 2
                 && navLinks >= 10 && pShare < 0.70;
         boolean form = forms >= 1 && fields >= 5 && chars < Math.max(200, pageText / 2);
+        // a shell shows a placeholder and renders its content itself: little text, no prose of its
+        // own, no heading of its own, no repeated blocks - and machinery that would fill it. The
+        // evidence has to be there, otherwise a short page without scripts is a short page, not a
+        // shell (that is 'mixed'); and a page that names itself in a heading has content, so a
+        // one-sentence "Impressum" with an analytics script is no shell either.
+        boolean shell = chars < MAX_TEXT_FOR_SHELL && proseChars < MIN_PROSE_FOR_DOCUMENT
+                && headings == 0 && cards == 0 && teasers == 0
+                && (scripts >= 2 || hiddenText >= MIN_HIDDEN_FOR_SHELL
+                        || (forms >= 1 && fields == 0));
         // prose is text in <p> that is not link text: a teaser page writes its headlines into
         // <p> inside <a>, so a paragraph share of 1.0 says nothing (measured: 100 % in <p>,
-        // 87 % of it in links). The second clause is for a short article without prose, and it
-        // needs the same ceiling.
-        boolean article = !index && !docs
-                && (proseShare >= 0.30 || (chars >= 1000 && teasers <= 2 && mainLink < 0.5));
+        // 87 % of it in links). A share alone is no article either: 35 characters of placeholder
+        // text are 35 % of a 99-character page, so the prose branch needs a paragraph of it. The
+        // second clause is for a short article without prose, and it needs the same ceiling.
+        boolean article = !index && !docs && !shell
+                && ((proseChars >= MIN_PROSE_FOR_DOCUMENT && proseShare >= 0.30)
+                        || (chars >= 1000 && teasers <= 2 && mainLink < 0.5));
         String evidence = String.format(Locale.ROOT,
                 "%d cards in %d groups (%s of the main text) · %d teaser in %d sections"
                         + " · %s prose in <p> · %s of the main text in links · %d headings"
@@ -615,18 +769,58 @@ public final class HtmlAnalysis {
                 cards, cardGroups, HtmlFormat.percent(cardShare), teasers, sectionCount,
                 HtmlFormat.percent(proseShare), HtmlFormat.percent(mainLink), headings,
                 provenAnchors, navLinks, fields);
+        if (hiddenFields > 0) {
+            // a shell keeps its form skeletons hidden: "0 fields" without this sentence is a
+            // number a reader draws the wrong conclusion from
+            evidence += (hiddenForms > 0)
+                    ? String.format(Locale.ROOT, " (%d in %d hidden containers)",
+                            hiddenFields, hiddenForms)
+                    : String.format(Locale.ROOT, " (%d in hidden containers)", hiddenFields);
+        }
         if (form) {
             kind = "form";
         } else if (index) {
             kind = "index";
         } else if (docs) {
             kind = "docs";
+        } else if (shell) {
+            kind = "shell";
+            // the generic evidence describes a page by what it carries; a shell is described by
+            // what it does not show yet - and by the machinery that will show it
+            evidence = shellEvidence(chars);
         } else if (article) {
             kind = "article";
         } else {
             kind = "mixed";
         }
         kindEvidence = evidence;
+    }
+
+    /**
+     * The evidence of a {@code shell}: the little it shows, and the machinery that will fill it.
+     *
+     * <p>
+     * The generic evidence ("0 cards, 0 teasers, 0 % prose, 0 % link text") is exactly the report
+     * that made a search mask look like an unclassifiable page: every number was correct and none
+     * said anything. This one names the placeholder, the scripts and the hidden containers - the
+     * three things that explain why the page is empty and what to do next.
+     * </p>
+     *
+     * @param chars text of the main region
+     * @return the evidence line
+     */
+    private String shellEvidence(int chars) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(chars).append(" chars in the main region, ").append(proseChars)
+                .append(" of them prose · ").append(scripts).append(" scripts · ")
+                .append(hiddenElements).append(" hidden containers (")
+                .append(HtmlFormat.chars(hiddenText)).append(" chars");
+        if (hiddenForms > 0 || hiddenFields > 0) {
+            sb.append(", ").append(hiddenForms).append(" forms, ").append(hiddenFields)
+                    .append(" fields");
+        }
+        sb.append(") · ").append(headings).append(" headings");
+        return sb.toString();
     }
 
     // ========================================================================
@@ -690,6 +884,76 @@ public final class HtmlAnalysis {
         return sum;
     }
 
+    /**
+     * Text length of a subtree as the page would read with its hidden containers shown.
+     *
+     * <p>
+     * The second measurement, next to {@link #text(Element)}: that one <em>is</em> the page text,
+     * and a hidden container is not page text - nobody sees it, and letting it in would break every
+     * share and every kind. This one answers the other question, the one an application shell
+     * raises: what is <em>in</em> the dialog skeletons? {@code html.outline {hidden: true}} and
+     * {@code html.read {hidden: true}} report it; nothing else does.
+     * </p>
+     *
+     * <p>
+     * Machinery stays out ({@code script}, form controls, …), exactly as in {@link #text(Element)}:
+     * a hidden {@code <select>} is a control, not prose.
+     * </p>
+     *
+     * @param element the element
+     * @return the length in characters, hidden containers included
+     */
+    public int textIncludingHidden(Element element) {
+        if (element == null) {
+            return 0;
+        }
+        Integer cached = hiddenTextMemo.get(element);
+        if (cached != null) {
+            return cached;
+        }
+        if (HtmlNodes.ignored(element)) {
+            hiddenTextMemo.put(element, 0);
+            return 0;
+        }
+        int sum = HtmlNodes.ownTextChars(element);
+        for (Element child : element.children()) {
+            sum += textIncludingHidden(child);
+        }
+        hiddenTextMemo.put(element, sum);
+        return sum;
+    }
+
+    /**
+     * Length of the text in links below an element, hidden containers included.
+     *
+     * @param element the element
+     * @return the length in characters
+     */
+    public int linkCharsIncludingHidden(Element element) {
+        if (element == null) {
+            return 0;
+        }
+        Integer cached = hiddenLinkMemo.get(element);
+        if (cached != null) {
+            return cached;
+        }
+        if (HtmlNodes.ignored(element)) {
+            hiddenLinkMemo.put(element, 0);
+            return 0;
+        }
+        int sum;
+        if (HtmlNodes.link(element)) {
+            sum = textIncludingHidden(element);
+        } else {
+            sum = 0;
+            for (Element child : element.children()) {
+                sum += linkCharsIncludingHidden(child);
+            }
+        }
+        hiddenLinkMemo.put(element, sum);
+        return sum;
+    }
+
     // ========================================================================
     // Accessors
     // ========================================================================
@@ -720,7 +984,7 @@ public final class HtmlAnalysis {
     }
 
     /** The reported document kind: {@code article}, {@code index}, {@code docs}, {@code form},
-     *  {@code mixed} or {@code empty}. */
+     *  {@code shell}, {@code mixed} or {@code empty}. */
     public String kind() {
         return kind;
     }
@@ -765,7 +1029,28 @@ public final class HtmlAnalysis {
         return generatedIds;
     }
 
-    /** Text length found in hidden elements (their own text only). */
+    /** Number of scripts of the whole document, {@code <head>} included. */
+    public int scripts() {
+        return scripts;
+    }
+
+    /**
+     * Number of style sheets of the whole document, {@code <head>} included: {@code <style>}
+     * blocks.
+     */
+    public int styles() {
+        return styles;
+    }
+
+    /** Number of external style sheets ({@code <link rel=stylesheet>}). */
+    public int stylesheets() {
+        return stylesheets;
+    }
+
+    /**
+     * Text length a hidden container carries (its subtree, machinery dropped) - not part of
+     * {@link #pageText()}.
+     */
     public int hiddenText() {
         return hiddenText;
     }
@@ -773,6 +1058,21 @@ public final class HtmlAnalysis {
     /** Number of hidden elements skipped. */
     public int hiddenElements() {
         return hiddenElements;
+    }
+
+    /** Number of forms inside hidden containers. */
+    public int hiddenForms() {
+        return hiddenForms;
+    }
+
+    /** Number of form fields inside hidden containers. */
+    public int hiddenFields() {
+        return hiddenFields;
+    }
+
+    /** Number of headings inside hidden containers. */
+    public int hiddenHeadings() {
+        return hiddenHeadings;
     }
 
     /** Number of links with an href. */
@@ -837,6 +1137,14 @@ public final class HtmlAnalysis {
             }
             sb.append('\n');
         }
+        if ("shell".equals(kind)) {
+            sb.append("NOTE     a shell: the visible text is a placeholder, the content is rendered"
+                    + " by script - a browser session (BrowserTool) shows it, html.resources lists"
+                    + " what it loads; ")
+                    .append(scripts).append(" scripts and ").append(hiddenElements)
+                    .append(" hidden containers (").append(HtmlFormat.chars(hiddenText))
+                    .append(" chars) are the machinery that fills it\n");
+        }
         if (main != null) {
             sb.append("main     ").append(main.ref()).append("  ").append(main.kind())
                     .append("  ").append(HtmlFormat.chars(main.chars())).append(" chars (")
@@ -880,12 +1188,27 @@ public final class HtmlAnalysis {
                 .append(" proven anchors, ").append(generatedIds).append(" generated)")
                 .append(" · img ").append(images).append(" (alt ").append(imagesWithAlt)
                 .append(") · table ").append(tables).append(" · pre ").append(preBlocks)
-                .append(" · form ").append(forms).append(" (").append(fields).append(" fields)")
-                .append('\n');
+                .append(" · form ").append(forms).append(" (").append(fields).append(" fields");
+        if (hiddenFields > 0) {
+            // a bare 0 here reads like "no form on this page"; the shell keeps it hidden
+            sb.append(", ").append(hiddenFields).append(" hidden");
+        }
+        sb.append(')').append('\n');
         sb.append("machinery script ").append(scripts).append(" · style ").append(styles)
+                .append(" · css ").append(stylesheets)
                 .append(" · template ").append(templates).append(" · iframe ").append(iframes)
                 .append(" · hidden ").append(hiddenElements).append(" (")
-                .append(HtmlFormat.chars(hiddenText)).append(" chars)");
+                .append(HtmlFormat.chars(hiddenText)).append(" chars");
+        if (hiddenForms > 0 || hiddenFields > 0) {
+            // what a hidden container holds is the whole point of counting it
+            if (hiddenForms > 0) {
+                sb.append(", ").append(hiddenForms).append(" forms");
+            }
+            if (hiddenFields > 0) {
+                sb.append(", ").append(hiddenFields).append(" fields");
+            }
+        }
+        sb.append(')');
         String repeated = repetitionText();
         if (!repeated.isEmpty()) {
             sb.append('\n').append("repetition ").append(repeated);
@@ -938,7 +1261,12 @@ public final class HtmlAnalysis {
         map.put("fields", fields);
         map.put("hiddenElements", hiddenElements);
         map.put("hiddenChars", hiddenText);
+        map.put("hiddenForms", hiddenForms);
+        map.put("hiddenFields", hiddenFields);
+        map.put("hiddenHeadings", hiddenHeadings);
         map.put("scripts", scripts);
+        map.put("styles", styles);
+        map.put("stylesheets", stylesheets);
         map.put("templates", templates);
         map.put("iframes", iframes);
         map.put("links", links);
