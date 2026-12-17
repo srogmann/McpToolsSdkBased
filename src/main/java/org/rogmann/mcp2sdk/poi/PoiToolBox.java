@@ -1759,7 +1759,8 @@ public class PoiToolBox {
                 poi.close(wbHandle)               - Close workbook
                 
                 --- Sheet operations ---
-                poi.getSheetNames(wbHandle)       - Get array of sheet names
+                poi.getSheetNames(wbHandle)       - Get array of sheet names (writable array:
+                                                    sort() works in place)
                 poi.getSheet(wbHandle, name)      - Get sheet handle by name
                 poi.getSheetByIndex(wbHandle, idx)- Get sheet handle by index
                 poi.createSheet(wbHandle, name)   - Create new sheet

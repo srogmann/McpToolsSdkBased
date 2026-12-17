@@ -7,6 +7,7 @@ import tools.jackson.databind.json.JsonMapper;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.rogmann.mcp2sdk.util.SseRahmen;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -466,14 +467,15 @@ public class LlmLogProxy {
     /**
      * Processes a single SSE line: collects the payload of {@code data:} lines and
      * captures the first-token timestamp.
+     *
+     * <p>The line is read by {@link SseRahmen#nutzlast}, which drops exactly one space after the
+     * field name and leaves the rest of the value alone - an indented payload is passed on as it
+     * came - and the terminator mark is recognised by {@link SseRahmen#istAbschluss} instead of
+     * being compared against a literal.</p>
      */
     private void handleSseLine(String line, List<String> sseDataLines, AtomicLong firstTokenNano) {
-        String trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) {
-            return;
-        }
-        String data = trimmed.substring("data:".length()).trim();
-        if (data.isEmpty() || "[DONE]".equals(data)) {
+        String data = SseRahmen.nutzlast(line);
+        if (data == null || data.isEmpty() || SseRahmen.istAbschluss(data)) {
             return;
         }
         sseDataLines.add(data);
@@ -485,7 +487,8 @@ public class LlmLogProxy {
     /**
      * Returns whether the given SSE payload contains an output token, i.e. a first-choice
      * delta carrying a non-empty {@code content}, {@code reasoning} or
-     * {@code reasoning_content} string.
+     * {@code reasoning_content} string, or a tool call fragment
+     * (see {@link #hasToolCallDelta}).
      */
     private boolean hasOutputToken(String dataLine) {
         JsonNode node;
@@ -501,7 +504,24 @@ public class LlmLogProxy {
         JsonNode delta = choices.get(0).get("delta");
         return delta != null && (isNonEmptyString(delta, "content")
                 || isNonEmptyString(delta, "reasoning")
-                || isNonEmptyString(delta, "reasoning_content"));
+                || isNonEmptyString(delta, "reasoning_content")
+                || hasToolCallDelta(delta));
+    }
+
+    /**
+     * Returns whether a streamed delta carries a tool call fragment.
+     *
+     * <p>The arguments of a tool call are generated tokens just like answer content, so a turn that
+     * ends in {@code finish_reason=tool_calls} does produce output. Not counting them left such a
+     * turn without a first-token timestamp - and with it without a TG rate - although the backend
+     * had generated tokens; that is the normal case of every tool round in a tool loop.</p>
+     *
+     * @param delta the {@code choices[0].delta} object of an SSE chunk
+     * @return true if the delta carries at least one tool call fragment
+     */
+    private static boolean hasToolCallDelta(JsonNode delta) {
+        JsonNode toolCalls = delta.get("tool_calls");
+        return toolCalls != null && toolCalls.isArray() && !toolCalls.isEmpty();
     }
 
     /**

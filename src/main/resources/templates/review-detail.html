@@ -81,8 +81,9 @@
         <td>
             <pre th:if="${a.code}" th:text="${a.value}">source</pre>
             <code th:unless="${a.code}" th:text="${a.value}">value</code>
-            <div th:if="${a.truncated}" class="hint">excerpt &mdash; complete value:
-                <code th:text="${a.artifact}">artifact</code></div>
+            <div th:if="${a.truncated}" class="hint">excerpt<span
+                    th:unless="${#strings.isEmpty(a.artifact)}"> &mdash; complete value:
+                <code th:text="${a.artifact}">artifact</code></span></div>
             <div th:if="${a.note}" class="hint" th:text="${a.note}"></div>
             <table th:if="${not #lists.isEmpty(a.checks)}">
                 <tr><th>Expectation</th><th>Outcome</th><th>Detail</th></tr>
@@ -134,8 +135,9 @@
             <td>
                 <pre th:if="${a.code}" th:text="${a.value}">output</pre>
                 <code th:unless="${a.code}" th:text="${a.value}">value</code>
-                <div th:if="${a.truncated}" class="hint">excerpt &mdash; complete value:
-                    <code th:text="${a.artifact}">artifact</code></div>
+                <div th:if="${a.truncated}" class="hint">excerpt<span
+                        th:unless="${#strings.isEmpty(a.artifact)}"> &mdash; complete value:
+                    <code th:text="${a.artifact}">artifact</code></span></div>
                 <div th:if="${a.note}" class="hint" th:text="${a.note}"></div>
                 <table th:if="${not #lists.isEmpty(a.checks)}">
                     <tr><th>Expectation</th><th>Outcome</th><th>Detail</th></tr>

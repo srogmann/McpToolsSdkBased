@@ -179,10 +179,18 @@ public final class ReviewAttributes {
     /**
      * A table of promised checks and their outcome. The text value is only a fallback for places
      * that render plain text ("2 of 3 met").
+     * <p>
+     * The value always counts <b>all declared checks</b>, not the rows that happen to fit onto the
+     * page: only the rows are bounded by {@link #MAX_CHECK_ROWS}, the verdict is not. A truncated
+     * table that reported "32 of 32 met" because the failing check sat in row 33 would make a red
+     * run look green - and its number would contradict the tool's own summary
+     * ("exit 1, 32 of 40 expectations met"), which counts every declared check. The note says how
+     * many rows are shown, so the missing rows are named rather than hidden.
+     * </p>
      *
      * @param key    machine-readable name
      * @param label  heading shown in the UI
-     * @param checks the rows, at most {@link #MAX_CHECK_ROWS}
+     * @param checks the rows; only the first {@link #MAX_CHECK_ROWS} are carried, all are counted
      * @return the attribute
      */
     public static ReviewAttribute checklist(String key, String label, List<ReviewCheck> checks) {
@@ -190,18 +198,21 @@ public final class ReviewAttributes {
             throw new IllegalArgumentException("Checklist attribute '" + key
                     + "' needs at least one check row.");
         }
-        List<ReviewCheck> rows = checks.size() > MAX_CHECK_ROWS
-                ? List.copyOf(checks.subList(0, MAX_CHECK_ROWS))
-                : List.copyOf(checks);
+        int total = checks.size();
         int met = 0;
-        for (ReviewCheck check : rows) {
+        for (ReviewCheck check : checks) {
             if (check.met()) {
                 met++;
             }
         }
+        boolean shortened = total > MAX_CHECK_ROWS;
+        List<ReviewCheck> rows = shortened
+                ? List.copyOf(checks.subList(0, MAX_CHECK_ROWS))
+                : List.copyOf(checks);
+        String note = shortened ? rows.size() + " of " + total + " rows shown" : "";
         return new ReviewAttribute(key, label, AttributeKind.CHECKLIST,
-                met + " of " + rows.size() + " met",
-                checks.size() > MAX_CHECK_ROWS, checks.size(), null, "", rows);
+                met + " of " + total + " met",
+                shortened, total, null, note, rows);
     }
 
     /**

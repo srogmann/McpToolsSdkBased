@@ -1,4 +1,4 @@
- package org.rogmann.mcp2sdk.rag;
+package org.rogmann.mcp2sdk.rag;
 
 import java.util.Locale;
 import java.util.function.Function;

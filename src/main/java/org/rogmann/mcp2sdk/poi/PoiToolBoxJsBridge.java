@@ -125,8 +125,11 @@ public class PoiToolBoxJsBridge implements JsModuleInterface {
         });
 
         // ---- Sheet-level ----
+        // A short list of strings that callers sort/filter: writable and fixed-size, so
+        // x.sort() works in place (GraalProxies.toWritableProxyArray).
         methods.put("getSheetNames", (ProxyExecutable) args ->
-                GraalProxies.toProxyArray((Object[]) poi.getSheetNames(workbook("getSheetNames", args))));
+                GraalProxies.toWritableProxyArray(
+                        poi.getSheetNames(workbook("getSheetNames", args))));
 
         methods.put("getSheet", (ProxyExecutable) args -> {
             PoiJsArgs.Call c = A.bind("getSheet", args);

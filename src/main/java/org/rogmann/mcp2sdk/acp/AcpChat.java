@@ -31,6 +31,7 @@ import org.rogmann.mcp2sdk.m2.MavenGuard;
 import org.rogmann.mcp2sdk.skills.Skill;
 import org.rogmann.mcp2sdk.skills.SkillsRegistry;
 import org.rogmann.mcp2sdk.tools.JavaScriptTool;
+import org.rogmann.mcp2sdk.util.SseRahmen;
 
 import com.agentclientprotocol.sdk.agent.AcpAgent;
 import com.agentclientprotocol.sdk.agent.AcpSyncAgent;
@@ -1177,11 +1178,11 @@ final class AcpChat {
                             LOG.info("AcpChat prompt in session {} cancelled", ids.sessionId());
                             return AcpSchema.PromptResponse.cancelled();
                         }
-                        if (!line.startsWith("data:")) {
+                        String payload = SseRahmen.nutzlast(line);
+                        if (payload == null || payload.isEmpty()) {
                             continue;
                         }
-                        String payload = line.substring(5).trim();
-                        if ("[DONE]".equals(payload)) {
+                        if (SseRahmen.istAbschluss(payload)) {
                             break;
                         }
                         JsonNode chunk;
@@ -1842,23 +1843,18 @@ final class AcpChat {
      * {@code [DONE]} (the WebUI expects SSE even for stream:false) — and the
      * SubAgentRunner unwraps the same shape for its children ({@code unwrapSse}); a plain
      * JSON body passes through unchanged.
+     *
+     * <p>The frame is read by {@link SseRahmen}: the terminator mark is recognised instead of
+     * being parsed as JSON, and a payload split over several {@code data:} lines is joined
+     * again before it is decoded.</p>
      */
     private static JsonNode completionResult(String body) {
-        String trimmed = body == null ? "" : body.stripLeading();
-        if (!trimmed.startsWith("data:")) {
+        List<String> payloads = SseRahmen.nutzlasten(body);
+        if (payloads.isEmpty()) {
+            // Plain JSON, or a frame that carried nothing but the terminator mark.
             return JSON.readTree(body);
         }
-        for (String line : trimmed.split("\n")) {
-            String payload = line.strip();
-            if (!payload.startsWith("data:")) {
-                continue;
-            }
-            payload = payload.substring("data:".length()).strip();
-            if (!payload.isEmpty() && !"[DONE]".equals(payload)) {
-                return JSON.readTree(payload);
-            }
-        }
-        return JSON.readTree(body);
+        return JSON.readTree(payloads.get(0));
     }
 
     /** The chat label for listings: the first 8 characters, plus a "_cN" suffix a fork left. */

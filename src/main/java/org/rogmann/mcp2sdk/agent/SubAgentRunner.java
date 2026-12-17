@@ -8,6 +8,7 @@ import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import org.rogmann.mcp2sdk.agent.ChatContextStore.ContextSnapshot;
 import org.rogmann.mcp2sdk.util.BoundedText;
+import org.rogmann.mcp2sdk.util.SseRahmen;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.databind.JsonNode;
@@ -305,7 +306,7 @@ final class SubAgentRunner {
                 McpClientTransport transport = HttpClientStreamableHttpTransport
                         .builder(mcpUrl).endpoint("/mcp").requestBuilder(requestBuilder).build();
                 mcpClient = McpClient.sync(transport)
-                        .requestTimeout(Duration.ofMinutes(20))   // a javascript_tool run may take minutes
+                        .requestTimeout(Duration.ofMinutes(20))   // a javascript-tool run may take minutes
                         .capabilities(McpSchema.ClientCapabilities.builder().build())
                         .build();
                 mcpClient.initialize();
@@ -660,24 +661,20 @@ final class SubAgentRunner {
      * Unwraps the SSE-style body the non-streaming branch of the proxy wraps its JSON answer in
      * ({@code data: {...}\n\ndata: [DONE]\n\n}). A body that is plain JSON is returned unchanged.
      *
+     * <p>The frame is read by {@link SseRahmen}: a {@code data:} payload spread over several lines
+     * is joined again, and the terminator mark is recognised as such instead of being handed on as
+     * if it were JSON. Only a body that starts like a frame is touched at all - a JSON answer whose
+     * <em>text</em> happens to contain a line beginning with {@code data:} stays as it is.</p>
+     *
      * @param body raw response body
      * @return the JSON of the first data payload, or the body itself
      */
     static String unwrapSse(String body) {
-        if (body == null || !body.stripLeading().startsWith("data:")) {
+        if (body == null || !SseRahmen.istRahmen(body)) {
             return body;
         }
-        for (String line : body.split("\n")) {
-            String trimmed = line.strip();
-            if (!trimmed.startsWith("data:")) {
-                continue;
-            }
-            String payload = trimmed.substring("data:".length()).strip();
-            if (!payload.isEmpty() && !"[DONE]".equals(payload)) {
-                return payload;
-            }
-        }
-        return body;
+        List<String> payloads = SseRahmen.nutzlasten(body);
+        return payloads.isEmpty() ? body : payloads.get(0);
     }
 
     /**

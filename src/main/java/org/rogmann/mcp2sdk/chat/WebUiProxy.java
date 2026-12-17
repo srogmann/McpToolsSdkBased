@@ -3,6 +3,7 @@ package org.rogmann.mcp2sdk.chat;
 import org.rogmann.mcp2sdk.ToolRegistry;
 import org.rogmann.mcp2sdk.ToolSpecWithState;
 import org.rogmann.mcp2sdk.agent.ChatContextStore;
+import org.rogmann.mcp2sdk.util.SseRahmen;
 import org.rogmann.mcp2sdk.utils.LlmUsage;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ArrayNode;
@@ -918,7 +919,8 @@ public class WebUiProxy {
 
                 if (llmResponse != null) {
                     // Convert to SSE format (Legacy behavior)
-                    String sseResponse = String.format("data: %s\n\ndata: [DONE]\n\n", llmResponse);
+                    String sseResponse = String.format("data: %s\n\ndata: %s\n\n",
+                            llmResponse, SseRahmen.ABSCHLUSS);
                     try (PrintWriter writer = response.getWriter()) {
                         writer.write(sseResponse);
                         writer.flush();
@@ -2133,7 +2135,7 @@ public class WebUiProxy {
                     }
                     String dataLine = parseText.substring(dataStart + 6, lineEnd).trim();
                     if (!dataLine.isEmpty()) {
-                        boolean isDoneLine = "[DONE]".equals(dataLine);
+                        boolean isDoneLine = SseRahmen.istAbschluss(dataLine);
                         // Record the client-side timestamps of the first output token (reasoning or
                         // answer) and of the first answer-content token, unless already captured.
                         // DONE-lines never carry a delta, so they are skipped here.
@@ -2272,7 +2274,7 @@ public class WebUiProxy {
      */
     String stripToolCallInterleaveContent(String clientLine, ToolCallInterleaveState state) {
         if (!suppressToolCallInterleave || state == null || clientLine == null
-                || clientLine.isEmpty() || "[DONE]".equals(clientLine)) {
+                || clientLine.isEmpty() || SseRahmen.istAbschluss(clientLine)) {
             return clientLine;
         }
         JsonNode root;
@@ -2347,9 +2349,13 @@ public class WebUiProxy {
      * Records the client-side timestamps of the first output token and of the first answer-content
      * token of a single SSE data payload, unless they are already captured.
      *
-     * <p>The first <em>output</em> token is the first delta that carries either reasoning
-     * ({@code reasoning}/{@code reasoning_content}) or answer content — it is the client-side
-     * counterpart of the server {@code time_to_first_token} and the fallback PP/TG boundary.
+     * <p>The first <em>output</em> token is the first delta that carries reasoning
+     * ({@code reasoning}/{@code reasoning_content}), answer content or a tool call fragment
+     * ({@code tool_calls}) — it is the client-side counterpart of the server
+     * {@code time_to_first_token} and the fallback PP/TG boundary. Tool calls count because their
+     * arguments are generated tokens: a tool round ends in {@code finish_reason=tool_calls} without
+     * any answer content, and without this a tool loop would never produce a rate
+     * (see {@link #hasToolCallDelta}).
      * The first <em>answer-content</em> token is the first delta carrying a non-null {@code content};
      * it is kept separately for diagnostics only. For a reasoning model the output token therefore
      * arrives before the answer-content token.
@@ -2387,12 +2393,31 @@ public class WebUiProxy {
         boolean hasReasoning = isNonNullString(delta, "reasoning")
                 || isNonNullString(delta, "reasoning_content");
         boolean hasAnswerContent = isNonNullString(delta, "content");
-        if (needOutput && (hasReasoning || hasAnswerContent)) {
+        boolean hasToolCall = hasToolCallDelta(delta);
+        if (needOutput && (hasReasoning || hasAnswerContent || hasToolCall)) {
             firstOutputNano.compareAndExchange(0L, System.nanoTime());
         }
         if (needContent && hasAnswerContent) {
             firstContentTime.compareAndExchange(null, LocalDateTime.now());
         }
+    }
+
+    /**
+     * Returns whether a streamed delta carries a tool call fragment.
+     *
+     * <p>The arguments of a tool call are generated tokens just like answer content, so a turn that
+     * ends in {@code finish_reason=tool_calls} does produce output. Not counting them left such a
+     * turn without any "first output token": {@link #recordUsageStatistics} then reported
+     * {@code ppTPS=0}, {@code tgTPS=0} and {@code estimated=true} although the backend had generated
+     * tokens - the normal case of every tool round in a tool loop, and the reason a tool-only turn
+     * showed no rate in the statistics file.</p>
+     *
+     * @param delta the {@code choices[0].delta} object of an SSE chunk
+     * @return true if the delta carries at least one tool call fragment
+     */
+    private static boolean hasToolCallDelta(JsonNode delta) {
+        JsonNode toolCalls = delta.get("tool_calls");
+        return toolCalls != null && toolCalls.isArray() && !toolCalls.isEmpty();
     }
 
     /**

@@ -1,5 +1,6 @@
 package org.rogmann.mcp2sdk.m2;
 
+import org.rogmann.mcp2sdk.utils.Globs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -614,27 +615,7 @@ public final class M2Resolver {
 
     /** Simple glob for entry names: {@code *} (no slash), {@code **} (anything), {@code ?}. */
     static boolean globMatches(String glob, String name) {
-        StringBuilder re = new StringBuilder(glob.length() * 2 + 4);
-        int n = glob.length();
-        for (int i = 0; i < n; i++) {
-            char c = glob.charAt(i);
-            switch (c) {
-                case '*' -> {
-                    if (i + 1 < n && glob.charAt(i + 1) == '*') {
-                        re.append(".*");
-                        i++;
-                        if (i + 1 < n && glob.charAt(i + 1) == '/') {
-                            i++; // consume the slash after **
-                        }
-                    } else {
-                        re.append("[^/]*");
-                    }
-                }
-                case '?' -> re.append("[^/]");
-                default -> re.append(".+^${}()|[]?\\/*".indexOf(c) >= 0 ? "\\" + c : String.valueOf(c));
-            }
-        }
-        return Pattern.compile(re.toString()).matcher(name).matches();
+        return Globs.matches(glob, name);
     }
 
     /** Validates an entry name: no absolute path, no traversal, no backslash. */

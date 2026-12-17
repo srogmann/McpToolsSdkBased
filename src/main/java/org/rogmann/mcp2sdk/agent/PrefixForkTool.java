@@ -59,7 +59,7 @@ public class PrefixForkTool {
      * the board (through the {@code board} module, docs/subagent.md §14) and the warning about an
      * unreachable board has to be true about both.
      */
-    static final String JAVASCRIPT_TOOL_NAME = "javascript_tool";
+    static final String JAVASCRIPT_TOOL_NAME = "javascript";
 
     /** What the model sees. The order is the order of docs/webui.md §3.4 (1..4), then the "when not". */
     private static final String DESCRIPTION = """
@@ -78,7 +78,7 @@ public class PrefixForkTool {
             and comments, the result carries a digest (docs/subagent.md). Off by default.
             Use it for independent, read-mostly work that differs only below facts you already share. \
             Do not use it for sequential steps, for a single lookup, for a number that \
-            javascript_tool would count exactly, or for threads that would edit the same file. \
+            javascript tool would count exactly, or for threads that would edit the same file. \
             It saves window space and wall-clock, not tokens: a thread generates what you would have \
             generated, plus its report.""";
 
