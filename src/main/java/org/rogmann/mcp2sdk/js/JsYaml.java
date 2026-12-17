@@ -88,6 +88,15 @@ import java.util.regex.Pattern;
  * so that checks can be anchored inside review sections. Findings carry a severity:
  * {@code error} (counts towards {@code errors}), {@code warning} and {@code info}.
  * </p>
+ *
+ * <h3>Size limit</h3>
+ * <p>
+ * The parser refuses a single document above {@value #DEFAULT_CODE_POINT_LIMIT} code
+ * points (the engine's own guard, which counts <em>code points</em>, not bytes). The
+ * limit applies per document - to the verified document and to the schema file - and
+ * can be raised with the system property {@value #PROP_CODE_POINT_LIMIT}, see
+ * {@link #codePointLimit()}.
+ * </p>
  */
 public final class JsYaml {
 
@@ -95,6 +104,28 @@ public final class JsYaml {
 
     /** Name reported in every result, so a caller can pin the checker's declared subset. */
     public static final String PARSER_NAME = "subset-v1/snakeyaml-engine";
+
+    /**
+     * System property that overrides the parser's code-point limit per YAML document
+     * (default {@value #DEFAULT_CODE_POINT_LIMIT} code points, the engine's own default).
+     * <p>
+     * The engine refuses a single document above that limit with
+     * {@code "The incoming YAML document exceeds the limit: <n> code points"}. The guard
+     * is kept - it is the cheap denial-of-service protection of the scanner - but its
+     * ceiling has to be adjustable: a growing register file (block mappings, block
+     * sequences, one document) crosses it eventually, and the limit counts
+     * <em>code points</em>, not bytes (a UTF-8 umlaut is one code point but two bytes).
+     * </p>
+     * <p>
+     * The property is read on every call, so it can be changed without restarting the
+     * server; it applies to the verified document <em>and</em> to the schema file (each
+     * document has its own budget).
+     * </p>
+     */
+    public static final String PROP_CODE_POINT_LIMIT = "mcp.js.yaml.codePointLimit";
+
+    /** Parser default of the code-point limit per document (3 MiB, counted in code points). */
+    public static final int DEFAULT_CODE_POINT_LIMIT = 3 * 1024 * 1024;
 
     /**
      * Shared schema registry (thread-safe; the networknt documentation recommends caching
@@ -118,6 +149,54 @@ public final class JsYaml {
 
     private JsYaml() {
         // Utility class
+    }
+
+    /**
+     * Reads the code-point limit per YAML document, see {@link #PROP_CODE_POINT_LIMIT}.
+     * <p>
+     * A value that is not a positive integer aborts with the property name and its value
+     * quoted: a typo must never be mistaken for the default, and a limit that silently
+     * falls back would only be noticed by the run that hits it.
+     * </p>
+     *
+     * @return the limit in code points (default {@value #DEFAULT_CODE_POINT_LIMIT})
+     * @throws IllegalStateException if the property is set but not a positive integer
+     */
+    static int codePointLimit() {
+        String raw = System.getProperty(PROP_CODE_POINT_LIMIT);
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_CODE_POINT_LIMIT;
+        }
+        int limit;
+        try {
+            limit = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("'" + PROP_CODE_POINT_LIMIT
+                    + "' is not a number (value: '" + raw
+                    + "'); expected a positive number of code points", e);
+        }
+        if (limit <= 0) {
+            throw new IllegalStateException("'" + PROP_CODE_POINT_LIMIT
+                    + "' must be positive (value: '" + raw + "')");
+        }
+        return limit;
+    }
+
+    /**
+     * Names the system property in a parser message when the code-point limit was hit -
+     * the engine's text ({@code "The incoming YAML document exceeds the limit: <n> code
+     * points"}) does not say how to raise it.
+     *
+     * @param message parser message (may be {@code null})
+     * @param limit   the limit that was in effect
+     * @return the message, extended by a hint if the limit was the cause
+     */
+    private static String withLimitHint(String message, int limit) {
+        if (message == null || !message.contains("exceeds the limit")) {
+            return message;
+        }
+        return message + " Raise it with -D" + PROP_CODE_POINT_LIMIT
+                + "=<code points> (current: " + limit + ").";
     }
 
     // ========================================================================
@@ -348,6 +427,7 @@ public final class JsYaml {
     // ========================================================================
 
     private static Map<String, Object> verifyInternal(String filePath, String schemaPath, String uniqueProperty) {
+        final int maxCodePoints = codePointLimit();
         Path source = resolveExistingFile(filePath);
         String rel = JsFileSystem.toRelative(source);
 
@@ -369,11 +449,13 @@ public final class JsYaml {
             LoadSettings settings = LoadSettings.builder()
                     .setLabel(rel)
                     .setAllowDuplicateKeys(false)
+                    .setCodePointLimit(maxCodePoints)
                     .build();
             root = new Load(settings).loadFromString(content);
         } catch (RuntimeException e) {
             findings.add(finding(rel, null, "error",
-                    "Parse error: " + sanitizeMessage(source, e.getMessage())));
+                    "Parse error: " + withLimitHint(sanitizeMessage(source, e.getMessage()),
+                            maxCodePoints)));
             return buildResult(rel, "parseError", findings, null);
         }
 
@@ -529,6 +611,7 @@ public final class JsYaml {
      * (duplicate mapping keys are hard errors there, too).
      */
     private static Map<String, Object> loadSchemaDocument(Path schemaSource) {
+        final int maxCodePoints = codePointLimit();
         String rel = JsFileSystem.toRelative(schemaSource);
         String content;
         try {
@@ -540,6 +623,7 @@ public final class JsYaml {
             LoadSettings settings = LoadSettings.builder()
                     .setLabel(rel)
                     .setAllowDuplicateKeys(false)
+                    .setCodePointLimit(maxCodePoints)
                     .build();
             Object root = new Load(settings).loadFromString(content);
             if (!(root instanceof Map)) {
@@ -551,7 +635,7 @@ public final class JsYaml {
                 throw e;
             }
             throw new JsUserRuntimeException("Schema '" + rel + "' is invalid: "
-                    + sanitizeMessage(schemaSource, e.getMessage()), e);
+                    + withLimitHint(sanitizeMessage(schemaSource, e.getMessage()), maxCodePoints), e);
         }
     }
 
@@ -1008,6 +1092,17 @@ public final class JsYaml {
                 no '..' and no escaping symlinks; all messages contain relative paths
                 only. Schema files themselves are parsed with duplicate-key rejection,
                 too.
+
+                Size limit (per document): the parser refuses a single document above
+                3 145 728 CODE POINTS (not bytes - a UTF-8 umlaut is one code point but
+                two bytes) with "The incoming YAML document exceeds the limit: 3145728
+                code points". The same budget applies to the schema file. Raise it with
+                the system property
+                    -Dmcp.js.yaml.codePointLimit=<code points>
+                e.g. -Dmcp.js.yaml.codePointLimit=8388608 for 8 MiB. The property is read
+                on every call (no restart needed); an invalid value aborts with the
+                property name and its value quoted. A limit hit is reported as a finding
+                (parse/verify) or as a refused diff - never as a silent green.
 
                 Limitations (deliberate): no full YAML semantics (see subset above);
                 "format" assertions are not enabled (use "pattern"); external $ref files
