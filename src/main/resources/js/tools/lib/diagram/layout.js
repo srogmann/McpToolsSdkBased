@@ -304,6 +304,7 @@ function prepare(model, options, limits) {
       label: raw.label,
       shape: raw.shape,
       group: raw.group,
+      labelRotation: raw.labelRotation || 0,
       fixed: raw.fixed,
       shift: raw.shift,
       rankFixed: raw.rank,
@@ -667,6 +668,11 @@ function findEdge(graph, from, to) {
 
 /**
  * Measures every label and assigns the node box.
+ * <p>
+ * A label can be vertical ({@code node.labelRotation} 90 or 270): then its width is the box's
+ * height and its line count times the line height is the box's width. For a horizontal label the
+ * arithmetic is exactly what it always was.
+ * </p>
  * @param {object} graph the graph
  */
 function measureNodes(graph) {
@@ -687,19 +693,35 @@ function measureNodes(graph) {
       textWidth = Math.max(textWidth, measure(graph, lines[l]));
     }
     var lineHeight = FONT_SIZE * 1.25;
+    var rotation = node.labelRotation || 0;
+    // A vertical label (labelRotation 90/270) trades width for height: the string runs along the
+    // box's height and the lines stack across its width. That is the answer to "a long title in a
+    // narrow box" - and the reason this is a measuring question, not a drawing question.
+    var vertical = rotation === 90 || rotation === 270;
+    // The box is measured in the internal TB space and transposed afterwards for LR/RL, and the
+    // transposition turns the label back with it. A vertical label of an LR/RL picture therefore
+    // ends up horizontal: its string will run along the transposed height, so that axis needs the
+    // horizontal padding, not the vertical one (otherwise the string is 2 x (PAD_X - PAD_Y) short).
+    // A force layout has the direction in its flow term and is not transposed (buildScene).
+    var transpose = graph.layoutMode !== 'force'
+      && (graph.direction === 'LR' || graph.direction === 'RL');
+    var swappedPadding = vertical && transpose;
+    var padX = swappedPadding ? PAD_Y : PAD_X;
+    var padY = swappedPadding ? PAD_X : PAD_Y;
+    var extentX = vertical ? lines.length * lineHeight : textWidth;
+    var extentY = vertical ? textWidth : lines.length * lineHeight;
     var width;
     var height;
     if (node.shape === 'circle') {
-      var diameter = Math.max(textWidth + 2 * PAD_X, lines.length * lineHeight + 2 * PAD_Y,
-        MIN_WIDTH);
+      var diameter = Math.max(extentX + 2 * padX, extentY + 2 * padY, MIN_WIDTH);
       width = diameter;
       height = diameter;
     } else if (node.shape === 'diamond' || node.shape === 'hexagon') {
-      width = Math.max(MIN_WIDTH, textWidth * 1.6 + 2 * PAD_X);
-      height = Math.max(MIN_HEIGHT, lines.length * lineHeight * 1.8 + 2 * PAD_Y);
+      width = Math.max(MIN_WIDTH, extentX * 1.6 + 2 * padX);
+      height = Math.max(MIN_HEIGHT, extentY * 1.8 + 2 * padY);
     } else {
-      width = Math.max(MIN_WIDTH, textWidth + 2 * PAD_X);
-      height = Math.max(MIN_HEIGHT, lines.length * lineHeight + 2 * PAD_Y);
+      width = Math.max(MIN_WIDTH, extentX + 2 * padX);
+      height = Math.max(MIN_HEIGHT, extentY + 2 * padY);
     }
     if (typeof node.w === 'number' && node.w > 0) {
       width = Math.max(width, node.w);
@@ -2194,6 +2216,40 @@ function route(graph) {
 }
 
 /**
+ * Whether every labelled node of the graph carries a vertical label.
+ * <p>
+ * That is the picture the {@code %% vlabel:} recipe builds: in a transposed direction (LR/RL) the
+ * vertical labels come out horizontal, so the whole drawing reads upright - and then the edge
+ * labels stay horizontal as well. One picture, one text orientation, whether it is the turned one
+ * or the upright one.
+ * </p>
+ * <p>
+ * A node without a label (a start/end pseudo state) does not count, and a graph with no labelled
+ * node at all is not "upright" - there is no text to decide by, so the picture keeps the edge
+ * labels across their lines like any turned picture.
+ * </p>
+ * @param {object} graph the graph
+ * @returns {boolean} true when every labelled node has a vertical label
+ */
+function allLabelsVertical(graph) {
+  var labelled = 0;
+  for (var i = 0; i < graph.nodes.length; i++) {
+    var node = graph.nodes[i];
+    if (node.dummy || node.shape === 'start' || node.shape === 'end') {
+      continue;
+    }
+    if (!node.lines || node.lines.length === 0) {
+      continue;
+    }
+    labelled++;
+    if (!node.labelRotation) {
+      return false;
+    }
+  }
+  return labelled > 0;
+}
+
+/**
  * Builds the scene from the placed graph: groups, edges, nodes and edge labels.
  * @param {object} graph the graph
  */
@@ -2246,7 +2302,15 @@ function buildScene(graph) {
   // requested direction in its flow term, so the scene is not rotated again - that would turn a
   // two-dimensional arrangement on its head.
   var internal = sceneLib.bounds(graph.scene.items);
-  sceneLib.orient(graph.scene, graph.layoutMode === 'force' ? 'TB' : graph.direction, internal);
+  // A picture has one text orientation: the transposition turns every label with it. When the node
+  // labels come out upright instead - every labelled node carries a vertical labelRotation, so the
+  // transposition turns them back - the edge labels stay upright too (the "%% vlabel:" recipe).
+  var transposed = graph.layoutMode !== 'force'
+    && (graph.direction === 'LR' || graph.direction === 'RL');
+  var edgeLabelRotation = (transposed && !allLabelsVertical(graph)) ? 90 : 0;
+  sceneLib.orient(graph.scene, graph.layoutMode === 'force' ? 'TB' : graph.direction, internal,
+    {edgeLabelRotation: edgeLabelRotation});
+  graph.scene.phases.edgeLabelRotation = edgeLabelRotation;
   if (hasPins(graph)) {
     applyPinTranslation(graph);
     finishWithOrigin(graph.scene, 10);
@@ -2560,6 +2624,11 @@ function groupBox(graph, id, byId, memberNodes, boxes) {
 
 /**
  * Emits the node shape and its label lines.
+ * <p>
+ * A vertical label ({@code node.labelRotation} 90/270) is emitted as turned text items: the line
+ * runs along the box's height, the lines stack across its width, and the turn is about the anchor
+ * point both backends rotate about - so shape and label stay together.
+ * </p>
  * @param {object} node the node
  * @param {Array<object>} out the item list
  */
@@ -2613,10 +2682,23 @@ function emitNode(node, out) {
   }
   var lineHeight = FONT_SIZE * 1.25;
   var totalHeight = node.lines.length * lineHeight;
+  var rotation = node.labelRotation || 0;
   for (var i = 0; i < node.lines.length; i++) {
     var lineY = y + h / 2 - totalHeight / 2 + lineHeight * (i + 0.5);
-    out.push(sceneLib.text(x + w / 2, lineY, node.lines[i],
-      {size: FONT_SIZE, anchor: 'middle', baseline: 'middle'}));
+    if (rotation) {
+      // The label is turned inside the box: the line runs along y and the lines stack along x.
+      // A right angle about the box centre maps (dx, dy) to (-dy, dx) (90) or (dy, -dx) (270),
+      // so the first line of a 90-degree label is the rightmost column, as on a turned page.
+      var offset = lineY - (y + h / 2);
+      var turnX = rotation === 90 ? x + w / 2 - offset : x + w / 2 + offset;
+      var turned = sceneLib.text(turnX, y + h / 2, node.lines[i],
+        {size: FONT_SIZE, anchor: 'middle', baseline: 'middle'});
+      turned.rotation = rotation;
+      out.push(turned);
+    } else {
+      out.push(sceneLib.text(x + w / 2, lineY, node.lines[i],
+        {size: FONT_SIZE, anchor: 'middle', baseline: 'middle'}));
+    }
   }
 }
 

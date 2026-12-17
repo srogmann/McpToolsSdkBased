@@ -33,6 +33,13 @@ var ARROWS = ['end', 'start', 'both', 'none'];
 var SIDES = ['n', 'e', 's', 'w'];
 
 /**
+ * How a node label can be turned inside its box: upright (0), running downwards (90) or running
+ * upwards (270). A vertical label is what puts a long title into a narrow box - the box trades
+ * width for height, see {@code p0measure}.
+ */
+var LABEL_ROTATIONS = [0, 90, 270];
+
+/**
  * How an edge is drawn: orthogonal (default), a shared tree bus, one straight line, or a smooth curve
  * with a short stub on the node's side (the Mermaid look).
  */
@@ -233,6 +240,28 @@ function optionalSide(value, what) {
 }
 
 /**
+ * Reads an optional label rotation: 0 (upright), 90 (running downwards) or 270 (running upwards).
+ * <p>
+ * Anything else is a defect with the value quoted - a silently upright label would look like a
+ * layout that ignored the request.
+ * </p>
+ * @param {*} value the raw value
+ * @param {string} what the field, for the message
+ * @returns {number} the rotation in degrees (0 when absent)
+ */
+function optionalLabelRotation(value, what) {
+  if (value === undefined || value === null || value === '') {
+    return 0;
+  }
+  var degrees = (typeof value === 'string') ? Number(String(value).trim()) : value;
+  if (typeof degrees !== 'number' || LABEL_ROTATIONS.indexOf(degrees) < 0) {
+    fail(what + ' must be 0, 90 or 270 degrees (a vertical label runs downwards or upwards),'
+      + ' got: ' + JSON.stringify(value));
+  }
+  return degrees;
+}
+
+/**
  * Validates and normalizes a raw model into the IR.
  * <p>
  * The input is not modified: every array and object is rebuilt, the notes of the frontend are
@@ -360,6 +389,8 @@ function normalize(raw, limits) {
       shape: oneOf(rawNode.shape, SHAPES, 'rect', "shape of node '" + nodeId + "'"),
       w: optionalNumber(rawNode.w, "node '" + nodeId + "': w"),
       h: optionalNumber(rawNode.h, "node '" + nodeId + "': h"),
+      labelRotation: optionalLabelRotation(rawNode.labelRotation,
+        "node '" + nodeId + "': labelRotation"),
       group: group,
       rank: optionalIndex(rawNode.rank, "node '" + nodeId + "': rank"),
       order: optionalIndex(rawNode.order, "node '" + nodeId + "': order"),
@@ -534,6 +565,7 @@ module.exports = {
   EDGE_STYLES: EDGE_STYLES,
   ARROWS: ARROWS,
   SIDES: SIDES,
+  LABEL_ROTATIONS: LABEL_ROTATIONS,
   ROUTES: ROUTES,
   CURVES: CURVES,
   LAYOUTS: LAYOUTS,

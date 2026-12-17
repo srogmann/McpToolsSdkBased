@@ -602,15 +602,32 @@ function translate(items, dx, dy) {
  * whose items sit at absolute coordinates (a pinned node) keeps them: a TB scene is unchanged, and
  * the others are reflected in place.
  * </p>
+ * <p>
+ * A transposition swaps the width and the height of every box, so every text turns a quarter turn
+ * with the picture ({@link turnLabel}): a node label would stand in a box that is far too narrow
+ * for it, and an edge label would be the only upright thing in a turned drawing. Both keep their
+ * relation to what they belong to - a node label across its box, an edge label across its line
+ * (which is how it sits in the TB picture, where the line runs the other way).
+ * </p>
+ * <p>
+ * A picture with upright text - the node labels of a transposed layout come out horizontal when
+ * every labelled node carries a vertical {@code labelRotation} - keeps its edge labels horizontal
+ * too: one picture, one text orientation. The caller says which case it is with
+ * {@code options.edgeLabelRotation} (0 or 90, default 90 = turn with the picture); the layout
+ * reports it as {@code phases.edgeLabelRotation}.
+ * </p>
  * @param {object} scene the scene in internal coordinates (modified)
  * @param {string} direction TB | BT | LR | RL
  * @param {object} box the internal bounds {minX, minY, maxX, maxY}
+ * @param {object} [options] {edgeLabelRotation: 0 | 90}
  * @returns {object} the scene
  */
-function orient(scene, direction, box) {
+function orient(scene, direction, box, options) {
   if (direction === 'TB') {
     return scene;
   }
+  var edgeLabelRotation = (options && options.edgeLabelRotation !== undefined)
+    ? options.edgeLabelRotation : 90;
   var sumY = box.minY + box.maxY;
   var items = scene.items;
   for (var i = 0; i < items.length; i++) {
@@ -619,13 +636,42 @@ function orient(scene, direction, box) {
       flipY(item, sumY);
     } else if (direction === 'LR') {
       swapXY(item);
+      turnLabel(item, edgeLabelRotation);
     } else if (direction === 'RL') {
       swapXY(item);
       // After the swap the x axis is the old y axis, so the mirror constant is sumY.
       flipX(item, sumY);
+      turnLabel(item, edgeLabelRotation);
     }
   }
   return scene;
+}
+
+/**
+ * Turns a text a quarter turn after the picture was transposed.
+ * <p>
+ * A transposition swaps width and height of every box, so a label that was written across the
+ * width has to be written across the height; it is placed at the transposed anchor (the swap
+ * already did that) and only its own direction changes. A label that was vertical before - a node
+ * with a {@code labelRotation} of its own - becomes horizontal again: its box is now wide, not
+ * tall. An edge label (no {@code nodeGroup}) takes the rotation the picture gives it, so that a
+ * drawing never shows two text orientations at once. Band titles ({@code kind: 'group'}) are not
+ * text items and keep their place in the corner.
+ * </p>
+ * @param {object} item the item (modified)
+ * @param {number} edgeLabelRotation the rotation of an edge label (0 or 90)
+ */
+function turnLabel(item, edgeLabelRotation) {
+  if (item.kind !== 'text') {
+    return;
+  }
+  if (!item.nodeGroup) {
+    item.rotation = edgeLabelRotation % 360;
+    return;
+  }
+  // A mirror image of the glyphs would be upside down; a quarter turn is the readable version:
+  // horizontal labels read downwards (90) after the transpose, vertical ones read across (0).
+  item.rotation = ((item.rotation || 0) % 180 === 0) ? 90 : 0;
 }
 
 /**

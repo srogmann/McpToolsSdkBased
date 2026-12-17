@@ -4,9 +4,9 @@
  * Supported: {@code flowchart}/{@code graph} in TB/TD/BT/LR/RL, the node shapes of §6.1, the edge
  * operators {@code -->}, {@code -.->}, {@code ==>}, {@code ---}, {@code ~~~}, {@code <-->} with
  * {@code |label|}, {@code subgraph ... end} with {@code direction}, and {@code %%}-comments that
- * carry our directives (pin/rank/port/weight/route/curve/layout). Everything else - the other
- * diagram types, icons, markdown formatting, {@code classDef}/{@code linkStyle} evaluation - is
- * either a clear error at the first line or a note. See docs/js/diagram-plan.md §6.1.
+ * carry our directives (pin/rank/port/weight/route/curve/layout/vlabel). Everything else - the
+ * other diagram types, icons, markdown formatting, {@code classDef}/{@code linkStyle} evaluation -
+ * is either a clear error at the first line or a note. See docs/js/diagram-plan.md §6.1.
  *
  *     var model = require('./diagram/parse-mermaid.js').parse(text);
  *
@@ -21,6 +21,7 @@
  *         %% weight: MODA->MODC 5
  *         %% curve: round
  *         %% layout: force
+ *         %% vlabel: MODC
  *         MODA --> MODC
  */
 
@@ -80,6 +81,7 @@ function parse(text) {
     ranks: {},
     ports: {},
     weights: {},
+    vlabels: {},
     headerSeen: false,
     lastDirectionLine: null
   };
@@ -296,7 +298,8 @@ function parseDirective(line, lineNumber, state) {
       + ' ignored');
     return;
   }
-  var match = /^(diagram|pin|rank|port|weight|route|curve|layout)\s*:\s*(.*)$/.exec(body);
+  var match = /^(diagram|pin|rank|port|weight|route|curve|layout|vlabel)\s*:\s*(.*)$/
+    .exec(body);
   if (!match) {
     return; // an ordinary comment
   }
@@ -387,6 +390,30 @@ function parseDirective(line, lineNumber, state) {
       return;
     }
     state.weights[weight[1] + '>' + weight[2]] = parseFloat(weight[3]);
+    return;
+  }
+  if (kind === 'vlabel') {
+    // A vertical label turns the string inside its box - the layout then trades width for height.
+    var vlabel = /^(.*?)(?:\s+(\d+))?$/.exec(rest);
+    var degrees = vlabel[2] === undefined ? 90 : parseInt(vlabel[2], 10);
+    if (degrees !== 90 && degrees !== 270) {
+      state.model.notes.push("parse-mermaid: line " + lineNumber + ": unknown vlabel angle '"
+        + vlabel[2] + "' (allowed: 90, 270 - a right angle keeps the box axis-parallel)");
+      return;
+    }
+    var vlabelIds = vlabel[1].split(',');
+    var named = 0;
+    for (var v = 0; v < vlabelIds.length; v++) {
+      var vid = vlabelIds[v].trim();
+      if (vid !== '') {
+        state.vlabels[vid] = degrees;
+        named++;
+      }
+    }
+    if (named === 0) {
+      state.model.notes.push("parse-mermaid: line " + lineNumber + ": malformed vlabel '"
+        + rest + "' (expected 'vlabel: A,B [90|270]')");
+    }
     return;
   }
 }
@@ -735,6 +762,18 @@ function applyDirectives(state) {
       state.nodeById[id].rank = state.ranks[id];
     } else {
       state.model.notes.push("parse-mermaid: the rank directive names '" + id
+        + "', which is not a node - ignored");
+    }
+  }
+  var vlabelId;
+  for (vlabelId in state.vlabels) {
+    if (!Object.prototype.hasOwnProperty.call(state.vlabels, vlabelId)) {
+      continue;
+    }
+    if (state.nodeById[vlabelId]) {
+      state.nodeById[vlabelId].labelRotation = state.vlabels[vlabelId];
+    } else {
+      state.model.notes.push("parse-mermaid: the vlabel directive names '" + vlabelId
         + "', which is not a node - ignored");
     }
   }

@@ -374,6 +374,14 @@ function applyGraphAttribute(state, groupId, key, value, line) {
       + ' rank is not enforced yet (docs/js/diagram-plan.md §7.1, p2ranks)');
     return;
   }
+  if (key === 'rotate' && !groupId) {
+    // Graphviz turns the finished drawing with `rotate=90`; here that is a step after the layout,
+    // because the layout measures the unrotated picture.
+    state.model.notes.push('parse-dot: rotate=' + value + ' on line ' + line + ' turns the whole'
+      + ' drawing - call diagram.rotate(scene, ' + value + ') after the layout (or use'
+      + ' labelrotate=90 on a node for a single vertical label)');
+    return;
+  }
   // Other graph attributes (bgcolor, fontname, ...) are read and ignored.
 }
 
@@ -484,6 +492,10 @@ function ensureNode(state, id, attrs, groupId) {
     if (attrs && attrs.shape !== undefined) {
       existing.shape = SHAPE_MAP[String(attrs.shape)] || 'rect';
     }
+    var rotationLater = labelRotationOf(merged, id);
+    if (rotationLater !== null) {
+      existing.labelRotation = rotationLater;
+    }
     if (groupId && !existing.group) {
       existing.group = groupId;
     }
@@ -491,12 +503,14 @@ function ensureNode(state, id, attrs, groupId) {
   }
   var label = merged.label === undefined ? id : String(merged.label);
   var shape = SHAPE_MAP[merged.shape === undefined ? 'box' : String(merged.shape)];
+  var rotation = labelRotationOf(merged, id);
   var node = {
     id: id,
     label: label.replace(/\\n/g, '\n').replace(/\\l/g, '\n').replace(/\\r/g, ''),
     shape: shape || 'rect',
     w: null,
     h: null,
+    labelRotation: rotation === null ? 0 : rotation,
     group: (merged.group !== undefined) ? String(merged.group) : groupId,
     rank: null,
     order: null,
@@ -504,6 +518,29 @@ function ensureNode(state, id, attrs, groupId) {
   };
   state.nodeById[id] = node;
   state.model.nodes.push(node);
+}
+
+/**
+ * Reads a node's label rotation from {@code labelrotate} (or {@code labelrotation}).
+ * <p>
+ * A vertical label is what puts a long title into a narrow box: the layout then trades width for
+ * height. An unknown value is an error with the value quoted, not a silently upright label.
+ * </p>
+ * @param {object} merged the merged node attributes (defaults and explicit ones)
+ * @param {string} id the node id (for the error message)
+ * @returns {number|null} 0, 90 or 270, or null when the attribute is absent
+ */
+function labelRotationOf(merged, id) {
+  var raw = merged.labelrotate === undefined ? merged.labelrotation : merged.labelrotate;
+  if (raw === undefined || raw === null || raw === '') {
+    return null;
+  }
+  var value = String(raw).trim();
+  if (value !== '0' && value !== '90' && value !== '270') {
+    throw new Error("diagram/parse-dot: unknown labelrotate '" + raw + "' on node '" + id
+      + "' (allowed: 0, 90, 270)");
+  }
+  return parseInt(value, 10);
 }
 
 /**

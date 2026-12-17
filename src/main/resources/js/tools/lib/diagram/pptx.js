@@ -605,7 +605,8 @@ function emitGroup(item, ctx) {
  * one - each is turned into a centre here, because the box is what PowerPoint positions. A
  * baseline-anchored label gets its centre a third of the size above the baseline (the same
  * convention the PDF backend uses). A rotated label turns about the same point it turns about in
- * SVG, because the box turns about its centre.
+ * SVG, because the box turns about its centre - and its anchor offset is a step along the turned
+ * text line, not along x.
  * </p>
  * @param {object} ctx the context
  * @param {object} label {text, x, y, size, anchor, baseline, bold, fill, rotation}
@@ -621,11 +622,18 @@ function emitLabel(ctx, label) {
   var pad = Math.max(3, scaledSize * 0.4);
   var w = round(Math.max(width + 2 * pad, scaledSize * 1.5));
   var h = round(Math.max(scaledSize * 2.2, 8));
-  // Where the anchor sits relative to the centre of the string: 'middle' IS the centre.
-  var shiftX = label.anchor === 'middle' ? 0 : (label.anchor === 'end' ? -width / 2 : width / 2);
-  var centreX = mapX(placed, label.x) + shiftX;
-  var centreY = mapY(placed, label.y)
-    - (label.baseline === 'alphabetic' ? scaledSize * 0.35 : 0);
+  // Where the anchor sits relative to the centre of the string: 'middle' IS the centre. With a
+  // turned label that offset is a step ALONG the text line, i.e. not along the x axis (the PDF
+  // backend does the same, so both backends put the string where the scene says).
+  var shift = label.anchor === 'middle' ? 0 : (label.anchor === 'end' ? -width / 2 : width / 2);
+  var angle = numberOr(label.rotation, 0) * Math.PI / 180;
+  var centreX = mapX(placed, label.x) + shift * Math.cos(angle);
+  var centreY = mapY(placed, label.y) + shift * Math.sin(angle);
+  if (label.baseline === 'alphabetic') {
+    // A step down the glyph axis - sideways for a turned label.
+    centreX += scaledSize * 0.35 * Math.sin(angle);
+    centreY -= scaledSize * 0.35 * Math.cos(angle);
+  }
   ctx.out.push({
     op: 'text',
     text: text,
