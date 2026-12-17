@@ -463,7 +463,8 @@ public class JsImage implements AutoCloseable {
                   //    model (webui.hasVision must be true, webui.model.url must be set;
                   //    image.status() names what is missing); the image is scaled to max
                   //    side 1568 and sent as base64 data URL.
-                  image.fonts()                           // installed font families (debug aid)
+                  image.fonts()                           // installed font families (debug aid);
+                                                          // a writable array, so sort() works in place
 
                 Raw samples - the PDF way (pdf.stream() delivers a JPEG unchanged, other filters
                 as decoded samples; nothing needs RGBA expansion in the script):
