@@ -20,6 +20,8 @@ import org.rogmann.mcp2sdk.agent.ForkCallers;
 import org.rogmann.mcp2sdk.js.GraalProxies;
 import org.rogmann.mcp2sdk.js.JsAgentBoardBridge;
 import org.rogmann.mcp2sdk.js.JsArchiveBridge;
+import org.rogmann.mcp2sdk.java.JsJavapBridge;
+import org.rogmann.mcp2sdk.javaxref.JsJavaXrefBridge;
 import org.rogmann.mcp2sdk.js.JsAsn1Bridge;
 import org.rogmann.mcp2sdk.js.JsCryptoBridge;
 import org.rogmann.mcp2sdk.js.JsDiffBridge;
@@ -29,11 +31,11 @@ import org.rogmann.mcp2sdk.js.JsFileSystemBridge;
 import org.rogmann.mcp2sdk.js.JsGitBridge;
 import org.rogmann.mcp2sdk.js.JsHtmlBridge;
 import org.rogmann.mcp2sdk.js.JsImageBridge;
-import org.rogmann.mcp2sdk.js.JsJavapBridge;
 import org.rogmann.mcp2sdk.js.JsM2Bridge;
 import org.rogmann.mcp2sdk.js.JsMcpProxyBridge;
 import org.rogmann.mcp2sdk.js.JsModuleInterface;
 import org.rogmann.mcp2sdk.js.JsPdfBridge;
+import org.rogmann.mcp2sdk.js.JsPythonBridge;
 import org.rogmann.mcp2sdk.js.JsRagBridge;
 import org.rogmann.mcp2sdk.js.JsSearchBridge;
 import org.rogmann.mcp2sdk.js.JsSQLiteBridge;
@@ -252,6 +254,12 @@ public class JavaScriptTool {
         // git calls are rare, and a module costs one line here instead of a schema per call.
         modules.put("git", new JsGitBridge());
         modules.put("javap", new JsJavapBridge());
+        // Call sites of Java bytecode (docs/js/javap.md §10.5): which method calls which, what an
+        // invokedynamic really calls (the lambda body) and on which source line - one class, read
+        // in place from the same substrate as javap, no JDK tool. A module of its own because a
+        // call path has its own vocabulary (edge kind, certainty, unresolved stops). Switch it off
+        // with -Dmcp2sdk.module.javaxref.enabled=false.
+        modules.put("javaxref", new JsJavaXrefBridge());
         // Read-only Maven repository (M2) access: classpath of a pom.xml, dependency tree,
         // JAR entry reads (the core is org.rogmann.mcp2sdk.m2.M2Resolver). The entry bytes
         // compose with javap/archive/search. Read-only by design (no write API; the sources
@@ -278,6 +286,7 @@ public class JavaScriptTool {
         // text) and nothing is fetched: this module converts what it is given, fetching is a
         // module of its own with its own host list.
         modules.put("html", new JsHtmlBridge());
+        modules.put("python", new JsPythonBridge());
         modules.put("poi", new PoiToolBoxJsBridge());
         modules.put("docx", new DocxToolBoxJsBridge());
         modules.put("pptx", new PptxToolBoxJsBridge());
