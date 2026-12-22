@@ -23,6 +23,7 @@ import org.rogmann.mcp2sdk.js.JsArchiveBridge;
 import org.rogmann.mcp2sdk.java.JsJavapBridge;
 import org.rogmann.mcp2sdk.javaxref.JsJavaXrefBridge;
 import org.rogmann.mcp2sdk.js.JsAsn1Bridge;
+import org.rogmann.mcp2sdk.js.JsBrowserApiStub;
 import org.rogmann.mcp2sdk.js.JsCryptoBridge;
 import org.rogmann.mcp2sdk.js.JsDiffBridge;
 import org.rogmann.mcp2sdk.js.JsErrorCode;
@@ -31,7 +32,7 @@ import org.rogmann.mcp2sdk.js.JsFileSystemBridge;
 import org.rogmann.mcp2sdk.js.JsGitBridge;
 import org.rogmann.mcp2sdk.js.JsHtmlBridge;
 import org.rogmann.mcp2sdk.js.JsImageBridge;
-import org.rogmann.mcp2sdk.js.JsM2Bridge;
+import org.rogmann.mcp2sdk.m2.JsM2Bridge;
 import org.rogmann.mcp2sdk.js.JsMcpProxyBridge;
 import org.rogmann.mcp2sdk.js.JsModuleInterface;
 import org.rogmann.mcp2sdk.js.JsPdfBridge;
@@ -157,6 +158,24 @@ public class JavaScriptTool {
 
     /** Maximum length of the source snippet shown for a JavaScript stack frame. */
     private static final int MAX_SNIPPET_CHARS = 160;
+
+    /**
+     * Text block of a successful call whose script produced no output at all.
+     * <p>
+     * Without it the result carried a text block with an empty string, which reaches the caller
+     * as the serialized content object {@code {"type":"text","text":""}} and reads like a broken
+     * tool rather than like "the script printed nothing". The placeholder says both what
+     * happened and how to produce output - {@code console.log(...)}, not {@code log(...)}:
+     * this sandbox binds {@code console.log} (like Node.js, which has no global {@code log}
+     * either) but no bare {@code log}.
+     * </p>
+     * <p>
+     * Only the text block is replaced; {@code structuredContent.output} stays {@code ""}, the
+     * machine-readable truth about what the script printed.
+     * </p>
+     */
+    private static final String EMPTY_OUTPUT_PLACEHOLDER =
+            "(no output, use `console.log(...)` for output)";
 
     /** Maximum length of an exception message (prefix, longer messages can be clipped) */
     private static final int MAX_EXCEPTION_MESSAGE_BEGIN = 8000;
@@ -481,6 +500,13 @@ public class JavaScriptTool {
           .append(" 'limit' characters, a note naming the number of omitted characters, and the last ")
           .append(TRUNCATED_OUTPUT_TAIL_CHARS)
           .append(" characters - log less or write the data to a file with fs.writeFile.");
+        // What the caller sees as the output, in one sentence: the completion value of the script
+        // (REPL-style, like the last line of a Node.js session) plus whatever was logged, and a
+        // named placeholder instead of an empty text block when neither produced anything.
+        sb.append(" A trailing expression's value is appended to the output (REPL-style, e.g.")
+          .append(" `2 + 2;` answers 4); a script that prints nothing answers '")
+          .append(EMPTY_OUTPUT_PLACEHOLDER)
+          .append("'.");
         sb.append(" CommonJS-style project modules are supported: load('./lib.js') or")
           .append(" load('./lib.js', {sha256: '<64 hex chars>'}) (also require('./lib.js'))")
           .append(" evaluate .js files from the permitted directories; paths starting with")
@@ -1095,6 +1121,12 @@ public class JavaScriptTool {
                 }
             }
 
+            // --- The two browser globals an LLM writes out of habit (see JsBrowserApiStub) ---
+            // atob/btoa are browser/Node APIs, not ECMAScript, and they are latin1-based: the
+            // names are bound so that a call answers with the encoding-safe way of this sandbox
+            // instead of a bare "btoa is not defined".
+            JsBrowserApiStub.members().forEach(jsBindings::putMember);
+
             // --- Wire the project-file module loader (CommonJS-style) ---
             // load('./lib.js') / load('./lib.js', {sha256: '<hex>'}) and require('./lib.js')
             // evaluate a '.js' file from the permitted directories as a CommonJS module and
@@ -1242,9 +1274,15 @@ public class JavaScriptTool {
             structuredContent.put("status", "success");
             structuredContent.put("output", capturedOutput);
 
+            // A script that printed nothing (or only evaluated to undefined) would leave an empty
+            // text block, which reaches the caller as {"type":"text","text":""} - it looks like a
+            // broken tool instead of "no output". Say it in prose; the structured field stays ""
+            // because that is the machine-readable truth about what the script printed.
+            String textOutput = capturedOutput.isEmpty() ? EMPTY_OUTPUT_PLACEHOLDER : capturedOutput;
+
             return CallToolResult.builder()
                 .isError(false)
-                .addTextContent(capturedOutput)
+                 .addTextContent(textOutput)
                 .structuredContent(structuredContent)
                 .build();
         } catch (Exception e) {

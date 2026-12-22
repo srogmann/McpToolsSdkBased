@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import java.util.Locale;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
@@ -25,8 +26,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Core cryptographic functions operating on byte arrays: hashing (MD5, SHA-1, SHA-256,
- * SHA-512), HMAC, AES-CBC/CTR convenience operations, the raw AES/ECB block engine and
- * deflate/inflate.
+ * SHA-512), HMAC, AES-CBC/CTR convenience operations, the raw AES/ECB block engine,
+ * deflate/inflate and Base64 as the text carrier of byte data.
  * <p>
  * Hashing works on byte arrays in memory or on files by streaming through an
  * {@link InputStream} (constant memory). All file access uses the same security checks as
@@ -56,6 +57,14 @@ public class JsCrypto {
 
     /** Streaming buffer size when hashing files. */
     private static final int STREAM_BUFFER_SIZE = 64 * 1024;
+
+    /** The characters of the standard Base64 alphabet (RFC 4648, section 4). */
+    private static final String BASE64_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    /** The characters of the URL-safe Base64 alphabet (RFC 4648, section 5). */
+    private static final String BASE64_ALPHABET_URL =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     /** Lowercase hex digits. */
     private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
@@ -658,6 +667,118 @@ public class JsCrypto {
     }
 
     // ------------------------------------------------------------------
+    // Base64
+    // ------------------------------------------------------------------
+
+    /**
+     * Encodes bytes as Base64 (RFC 4648).
+     * <p>
+     * Base64 is a text carrier, not a cipher: it makes byte data survive a channel that only
+     * carries text (a JSON string, a PEM block, a JWT segment, a column of a CSV file). The
+     * bytes themselves are the caller's business - text is encoded first
+     * ({@code fs.encode(text)}, UTF-8).
+     * </p>
+     *
+     * @param data     the bytes
+     * @param urlSafe  {@code true} for the URL-safe alphabet ({@code -} and {@code _} instead
+     *                 of {@code +} and {@code /})
+     * @param padding  {@code true} to append the {@code =} padding
+     * @return the Base64 text
+     */
+    public static String base64Encode(byte[] data, boolean urlSafe, boolean padding) {
+        if (data == null) {
+            throw new IllegalArgumentException("crypto.base64: data must not be null");
+        }
+        Base64.Encoder encoder = urlSafe ? Base64.getUrlEncoder() : Base64.getEncoder();
+        if (!padding) {
+            encoder = encoder.withoutPadding();
+        }
+        return encoder.encodeToString(data);
+    }
+
+    /**
+     * Decodes Base64 text (RFC 4648).
+     * <p>
+     * Strict where it matters: a character outside the alphabet is an error that names the
+     * character and its index, and a length that cannot be a Base64 length is refused. One and
+     * two missing padding characters are accepted ({@code QQ} and {@code QUI}), because the
+     * padding is transport detail and both spellings name the same bytes.
+     * </p>
+     *
+     * @param text       the Base64 text
+     * @param urlSafe    {@code true} to accept the URL-safe alphabet
+     * @param whitespace {@code true} to drop spaces, tabs and line breaks first (a PEM body;
+     *                   the {@code -----BEGIN ...-----} lines have to be removed by the caller)
+     * @return the bytes
+     */
+    public static byte[] base64Decode(String text, boolean urlSafe, boolean whitespace) {
+        if (text == null) {
+            throw new IllegalArgumentException("crypto.base64Decode: text must not be null");
+        }
+        String content = whitespace ? stripAsciiWhitespace(text) : text;
+        if (content.isEmpty()) {
+            return new byte[0];
+        }
+        String alphabet = urlSafe ? BASE64_ALPHABET_URL : BASE64_ALPHABET;
+        for (int i = 0; i < content.length(); i++) {
+            char c = content.charAt(i);
+            if (c == '=' && i >= content.length() - 2) {
+                continue;
+            }
+            if (alphabet.indexOf(c) < 0) {
+                throw new IllegalArgumentException("crypto.base64Decode: illegal character '"
+                        + describeChar(c) + "' at index " + i + " - the "
+                        + (urlSafe ? "URL-safe" : "standard")
+                        + " alphabet is expected (RFC 4648)");
+            }
+        }
+        int remainder = content.length() % 4;
+        if (remainder == 1) {
+            throw new IllegalArgumentException("crypto.base64Decode: the text has "
+                    + content.length() + " characters - a Base64 length is a multiple of 4"
+                    + " (or leaves a remainder of 2 or 3 when the padding is left out)");
+        }
+        String padded = remainder == 0 ? content : content + "==".substring(0, 4 - remainder);
+        Base64.Decoder decoder = urlSafe ? Base64.getUrlDecoder() : Base64.getDecoder();
+        try {
+            return decoder.decode(padded);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("crypto.base64Decode: " + reasonOf(e), e);
+        }
+    }
+
+    /**
+     * Removes the ASCII whitespace characters from a text.
+     *
+     * @param text the text
+     * @return the text without spaces, tabs, carriage returns and line feeds
+     */
+    private static String stripAsciiWhitespace(String text) {
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Renders a character for an error message: printable ASCII as itself, everything else as
+     * its code point.
+     *
+     * @param c the character
+     * @return the printable form
+     */
+    private static String describeChar(char c) {
+        if (c >= 0x20 && c < 0x7f) {
+            return String.valueOf(c);
+        }
+        return String.format(Locale.ROOT, "\\u%04x", (int) c);
+    }
+
+    // ------------------------------------------------------------------
     // Help
     // ------------------------------------------------------------------
 
@@ -707,14 +828,32 @@ public class JsCrypto {
                    (Whole archives stay the job of the 'archive' module; pdf.stream() applies
                    the PDF filters including predictors.)
 
+                5) Base64 (RFC 4648) - a text carrier for byte data, not a cipher: a JSON field,
+                   a PEM body, a JWT segment, a DER field, a base64 column of a CSV.
+                   crypto.base64(data[, options]) -> String
+                       options: {url:true} the URL-safe alphabet (- and _ instead of + and /),
+                       {padding:false} to leave out the '=' at the end.
+                   crypto.base64Decode(text[, options]) -> Uint8Array
+                       options: {url:true} for the URL-safe alphabet, {whitespace:true} to drop
+                       spaces and line breaks first (a PEM body - remove the -----BEGIN-----
+                       lines yourself). 1 or 2 missing '=' are accepted; an illegal character
+                       is an error that names the character and its index.
+                   No charset is guessed: encode text first, crypto.base64(fs.encode(text)).
+                   atob/btoa are browser/Node APIs (WHATWG HTML), not ECMAScript - and btoa
+                   encodes latin1 code units, not UTF-8. Neither exists here: btoa(...)/atob(...)
+                   are stubs that throw this advice. TextEncoder/TextDecoder/Buffer are absent as
+                   well (fs.encode/fs.decode and Uint8Array take their place).
+
                 Examples:
                     var h = crypto.sha256("out.bin");                 // hash a file
                     var ht = crypto.sha256(fs.encode("hello"));       // hash text (UTF-8 bytes)
                     var h512 = crypto.sha512(bytes);                  // 128 hex characters
                     var pt = crypto.aesCbcDecrypt(key, iv, ct);       // padded AES-CBC
                     var raw = crypto.inflate(bytes, 'zlib');          // PDF /FlateDecode
-                    Reference vectors are validated by the JUnit tests JsCryptoTest and
-                    JsCryptoKatTest.
+                    var b64 = crypto.base64(bytes);                   // text carrier
+                    var back = crypto.base64Decode(b64);              // the same bytes
+                    Reference vectors are validated by the JUnit tests JsCryptoTest,
+                    JsCryptoKatTest and JsCryptoBase64Test.
 
                 --- Help ---
                 crypto.help()              - This help text.

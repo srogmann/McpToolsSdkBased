@@ -12,8 +12,9 @@ import java.util.Map;
  * <p>
  * Creates a {@link ProxyObject} namespace {@code "crypto"} exposing hashing functions
  * ({@code md5}, {@code sha1}, {@code sha256}, {@code sha512}), HMAC ({@code hmac}), the
- * convenience block ciphers ({@code aesCbcEncrypt}, {@code aesCbcDecrypt}, {@code aesCtrXor})
- * and the compression primitives ({@code inflate}, {@code deflate}).
+ * convenience block ciphers ({@code aesCbcEncrypt}, {@code aesCbcDecrypt}, {@code aesCtrXor}),
+ * the compression primitives ({@code inflate}, {@code deflate}) and the Base64 text carrier
+ * ({@code base64}, {@code base64Decode}).
  * </p>
  * <p>
  * Hashing: a single string argument is treated as a file path (streamed); a byte array
@@ -45,12 +46,13 @@ public class JsCryptoBridge implements JsModuleInterface {
     @Override
     public String getSummary() {
         return "`crypto.help()` explains hashing, HMAC, the AES-CBC/CTR convenience block "
-                + "ciphers and deflate/inflate (`crypto.inflate`) for compressed streams";
+                + "ciphers, deflate/inflate (`crypto.inflate`) for compressed streams and "
+                + "Base64 as the text carrier of byte data";
     }
 
     @Override
     public String getHelpTip() {
-        return "crypto.help() (hashing, HMAC, AES-CBC/CTR, inflate)";
+        return "crypto.help() (hashing, HMAC, AES-CBC/CTR, inflate, base64)";
     }
 
     @Override
@@ -125,6 +127,26 @@ public class JsCryptoBridge implements JsModuleInterface {
                     ? (int) args[2].asLong() : -1;
             return toU8(uint8ArrayCtor,
                     JsCrypto.deflate(GraalProxies.toByteArray(args[0]), format, level));
+        });
+
+        methods.put("base64", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "base64(data[, options]) - options: {url:true, padding:false}");
+            return JsCrypto.base64Encode(GraalProxies.toByteArray(args[0]),
+                    optionBoolean(args, 1, "url", false),
+                    optionBoolean(args, 1, "padding", true));
+        });
+
+        methods.put("base64Decode", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "base64Decode(text[, options]) - options: {url:true,"
+                    + " whitespace:false}");
+            if (!args[0].isString()) {
+                throw new IllegalArgumentException("Usage: crypto.base64Decode(text[, options])"
+                        + " - text must be a string, but was "
+                        + GraalProxies.describeType(args[0]));
+            }
+            return toU8(uint8ArrayCtor, JsCrypto.base64Decode(args[0].asString(),
+                    optionBoolean(args, 1, "url", false),
+                    optionBoolean(args, 1, "whitespace", false)));
         });
 
         methods.put("help", (ProxyExecutable) args -> helpText());
@@ -220,5 +242,39 @@ public class JsCryptoBridge implements JsModuleInterface {
             return null;
         }
         return GraalProxies.toByteArray(v);
+    }
+
+    /**
+     * Reads a boolean member of an options object at {@code args[index]}.
+     * <p>
+     * Strict on purpose: the options of this module are small and spelled out in the help
+     * text, so a value that is neither {@code true} nor {@code false} is a caller error, not
+     * something to coerce.
+     * </p>
+     *
+     * @param args     the call arguments
+     * @param index    the index of the options object
+     * @param key      the member name
+     * @param fallback the value used when the argument or the member is absent
+     * @return the value
+     */
+    protected static boolean optionBoolean(Value[] args, int index, String key, boolean fallback) {
+        if (args.length <= index || args[index] == null || args[index].isNull()) {
+            return fallback;
+        }
+        Value options = args[index];
+        if (!options.hasMembers()) {
+            throw new IllegalArgumentException("options must be an object, e.g. {" + key
+                    + ": " + fallback + "}");
+        }
+        Value value = options.getMember(key);
+        if (value == null || value.isNull()) {
+            return fallback;
+        }
+        if (value.isBoolean()) {
+            return value.asBoolean();
+        }
+        throw new IllegalArgumentException("option '" + key + "' must be true or false, but was "
+                + GraalProxies.describeType(value));
     }
 }
