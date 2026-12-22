@@ -69,6 +69,12 @@ final class AcpFileAccess {
     /** Writes locally (the classic path, with the same FileChangeWatch hook the MCP tools use). */
     static void writeLocal(Path targetFile, String content) {
         try {
+            WorkProject.assertWritable(targetFile, "acp.write");
+        } catch (WorkProject.ReadOnlyAccessException e) {
+            // The ACP route reports user-facing errors as IllegalArgumentException.
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        try {
             FileChangeWatch.beforeWrite(targetFile, FileChangeWatch.Kind.MODIFIED);
             Files.writeString(targetFile, content);
         }

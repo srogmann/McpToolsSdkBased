@@ -40,6 +40,7 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import org.rogmann.mcp2sdk.utils.ZipEntryReader;
+import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1290,6 +1291,7 @@ public class JsArchive {
             throw new JsUserRuntimeException("Cannot write zip archive '"
                     + JsFileSystem.toRelative(target) + "': the path has no parent directory.");
         }
+        JsFileSystem.assertWritable(target, "archive.write");   // the archive replaces its target
         Path tmp = null;
         long uncompressed = 0;
         try {
@@ -1454,6 +1456,7 @@ public class JsArchive {
      * Replaces the target with the temporary file, atomically where the file system allows it.
      */
     private static void moveIntoPlace(Path tmp, Path target) {
+        FileChangeWatch.beforeWrite(target);   // the previous archive is replaced in a moment
         try {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException e) {

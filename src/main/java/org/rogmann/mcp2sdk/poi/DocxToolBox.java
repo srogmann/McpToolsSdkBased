@@ -83,6 +83,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
+import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.LoggerFactory;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
@@ -292,11 +293,13 @@ public class DocxToolBox {
             throw notFound("Document not found (invalid handle): " + docHandle);
         }
         Path path = PoiPaths.resolveSafePath(filePath);
+        PoiPaths.assertWritable(path, "docx.save");   // before createDirectories: no dir in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
+            FileChangeWatch.beforeWrite(path);
             try (FileOutputStream fos = new FileOutputStream(path.toFile())) {
                 doc.write(fos);
             }

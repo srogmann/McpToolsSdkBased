@@ -69,7 +69,7 @@ public class FindFilesByGlobTool {
 
         Map<String, Object> fileCountLimitProp = new HashMap<>();
         fileCountLimitProp.put("type", "integer");
-        fileCountLimitProp.put("description", "Optional maximum number of files to return");
+        fileCountLimitProp.put("description", "Optional maximum number of files to return; the result then says that the limit was reached - there may be more matches (raise the limit or narrow the search with subDirectoryRelativePath to see them)");
         properties.put("fileCountLimit", fileCountLimitProp);
 
         Map<String, Object> subDirectoryRelativePathProp = new HashMap<>();
@@ -219,20 +219,42 @@ public class FindFilesByGlobTool {
 
             walkAndMatch(searchRoot, projectDir, filter, rootLevelFilter, projectSubExcludePattern, matchingFiles, limit);
 
+            // The walk stops as soon as the limit is reached. That has to be said: "Found 100
+            // file(s)" without a note reads like the complete list (in the session that produced
+            // this note, a model took 100 of 343 matches for all of them). The count is therefore
+            // phrased as a lower bound; a second counting pass is deliberately not done - the same
+            // full walk on a tree with .venv/third_party is expensive, and "at least N" already
+            // removes the wrong conclusion.
+            boolean truncated = matchingFiles.size() >= limit;
+
             LOGGER.fine("Found " + matchingFiles.size() + " file(s) matching pattern '" + globPattern +
                     "' in project '" + projectName + "' under subdirectory '" + subDirectoryRelativePath + "'");
 
             // Increment success count
             state.callsOk().incrementAndGet();
 
+            String message = truncated
+                    ? "Found at least " + matchingFiles.size() + " file(s) matching pattern"
+                        + " (limit reached - there may be more)"
+                    : "Found " + matchingFiles.size() + " file(s) matching pattern";
+
             Map<String, Object> structuredContent = new HashMap<>();
             structuredContent.put("status", "success");
             structuredContent.put("files", matchingFiles);
             structuredContent.put("fileCount", matchingFiles.size());
-            structuredContent.put("message", "Found " + matchingFiles.size() + " file(s) matching pattern");
+            structuredContent.put("truncated", truncated);
+            structuredContent.put("message", message);
 
             StringBuilder textContentBuilder = new StringBuilder();
-            textContentBuilder.append("Found ").append(matchingFiles.size()).append(" file(s) matching pattern '").append(globPattern).append("':\n");
+            if (truncated) {
+                textContentBuilder.append("Found at least ").append(matchingFiles.size())
+                        .append(" file(s) matching pattern '").append(globPattern)
+                        .append("' (limit reached - there may be more; raise fileCountLimit to see"
+                                + " them):\n");
+            } else {
+                textContentBuilder.append("Found ").append(matchingFiles.size())
+                        .append(" file(s) matching pattern '").append(globPattern).append("':\n");
+            }
             for (Map<String, Object> fileInfo : matchingFiles) {
                 textContentBuilder.append("  - ").append(fileInfo.get("path"));
                 Long size = (Long) fileInfo.get("size");

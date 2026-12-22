@@ -4,7 +4,9 @@ import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -223,8 +225,18 @@ public class JsFileSystemBridge implements JsModuleInterface {
         // ---- List / inspect ----
         methods.put("readdir", (ProxyExecutable) args -> {
             String dir = args.length > 0 && !args[0].isNull() ? args[0].asString() : ".";
-            List<String> names = JsFileSystem.readdir(dir);
-            return GraalProxies.toWritableProxyArray(names);
+            if (!readdirWithFileTypes(args.length > 1 ? args[1] : null)) {
+                List<String> names = JsFileSystem.readdir(dir);
+                return GraalProxies.toWritableProxyArray(names);
+            }
+            // Node.js shape: fs.readdirSync(path, {withFileTypes: true}) returns Dirent objects
+            // (name + type predicates) instead of names. The array is read-only - a script sorts
+            // a copy (Array.from(...)); the data belongs to the Java side.
+            List<Object> entries = new ArrayList<>();
+            for (JsFileSystem.DirEntry entry : JsFileSystem.readdirEntries(dir)) {
+                entries.add(createDirentProxy(entry));
+            }
+            return GraalProxies.toProxyArray(entries);
         });
 
         methods.put("listFiles", (ProxyExecutable) args -> {
@@ -543,6 +555,59 @@ public class JsFileSystemBridge implements JsModuleInterface {
             return null;
         });
         return ProxyObject.fromMap(methods);
+    }
+
+    /**
+     * Reads the options object of {@code readdir(path, options)}.
+     * <p>
+     * Implemented is Node's {@code withFileTypes}. {@code recursive: true} is rejected rather
+     * than ignored - a silent one-level listing looks like a complete tree, which is exactly the
+     * kind of quiet wrong answer an options object must not produce. Other members (Node has
+     * e.g. {@code encoding}) do not change what is listed and are ignored, as they are for the
+     * encoding options of {@code readFile}.
+     * </p>
+     * @param options the second argument of the call (may be null or undefined)
+     * @return true if the entries are to be returned as Dirent objects
+     * @throws IllegalArgumentException if the argument is not an object, {@code withFileTypes}
+     *         is not a boolean, or {@code recursive: true} is requested
+     */
+    private static boolean readdirWithFileTypes(Value options) {
+        if (options == null || options.isNull()) {
+            return false;
+        }
+        if (!options.hasMembers()) {
+            throw new IllegalArgumentException("Usage: fs.readdir(path[, {withFileTypes: true}])"
+                    + " - the second argument must be an options object, got "
+                    + GraalProxies.describeType(options) + ".");
+        }
+        Boolean withFileTypes = memberBoolean(options, "withFileTypes");
+        Boolean recursive = memberBoolean(options, "recursive");
+        if (recursive != null && recursive) {
+            throw new IllegalArgumentException("fs.readdir(path, {recursive: true}) is not"
+                    + " supported: it lists one directory level. Recurse yourself over"
+                    + " entry.isDirectory() (fs.readdir(path, {withFileTypes: true})) or use the"
+                    + " find_files_by_glob tool for a tree.");
+        }
+        return withFileTypes != null && withFileTypes;
+    }
+
+    /**
+     * Wraps a {@link JsFileSystem.DirEntry} as a Node.js-style {@code Dirent}.
+     * <p>
+     * The type predicates are <em>methods</em> ({@code entry.isDirectory()}), as in Node.js -
+     * a property would make an existing script fail with "e.isDirectory is not a function" the
+     * other way round. Arguments are ignored, like Node does it.
+     * </p>
+     * @param entry the entry with its attributes
+     * @return a ProxyObject with {@code name} and the three predicates
+     */
+    private static ProxyObject createDirentProxy(JsFileSystem.DirEntry entry) {
+        Map<String, Object> dirent = new LinkedHashMap<>();
+        dirent.put("name", entry.name());
+        dirent.put("isFile", (ProxyExecutable) args -> entry.isFile());
+        dirent.put("isDirectory", (ProxyExecutable) args -> entry.isDirectory());
+        dirent.put("isSymbolicLink", (ProxyExecutable) args -> entry.isSymbolicLink());
+        return ProxyObject.fromMap(dirent);
     }
 
     /**

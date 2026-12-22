@@ -138,6 +138,18 @@ public class CreateNewFileTool {
                 .build();
         }
 
+        // A read-only root (an add-on mounted ro, or IDE_PROJECT_ACCESS=ro) refuses the file
+        // before it is created - and before its parent directories are.
+        try {
+            WorkProject.assertWritable(targetFile, NAME);
+        } catch (WorkProject.ReadOnlyAccessException e) {
+            LOGGER.warn("Refused write into a read-only root: " + targetFile);
+            return CallToolResult.builder()
+                .isError(true)
+                .addTextContent(e.getMessage())
+                .build();
+        }
+
         if (Files.exists(targetFile) && !overwrite) {
             String errorMsg = "File already exists and overwrite is not allowed: "
                 + projectBaseDir.relativize(targetFile)

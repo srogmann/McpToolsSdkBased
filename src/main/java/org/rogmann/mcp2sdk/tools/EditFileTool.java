@@ -157,6 +157,19 @@ public class EditFileTool {
                         .build();
             }
 
+            // A read-only root (an add-on mounted ro, or IDE_PROJECT_ACCESS=ro) refuses the edit
+            // before anything is read or compared - "this file is read-only" is the answer, not
+            // "no occurrence found".
+            try {
+                WorkProject.assertWritable(targetFile, NAME);
+            } catch (WorkProject.ReadOnlyAccessException e) {
+                LOGGER.warn("Refused write into a read-only root: " + targetFile);
+                return CallToolResult.builder()
+                        .isError(true)
+                        .addTextContent(e.getMessage())
+                        .build();
+            }
+
             if (!Files.exists(targetFile)) {
                 String errorMsg = "File does not exist in project " + projectName + ": " + projectDir.relativize(targetFile);
                 LOGGER.info("File not found for editing: " + targetFile);

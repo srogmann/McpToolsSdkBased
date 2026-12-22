@@ -52,6 +52,28 @@ public interface JsErrorCode {
     /** The addressed object does not exist (file, handle, paragraph, table, comment, ...). */
     String NOT_FOUND = "NOT_FOUND";
 
+    /**
+     * The path is readable but lies in a read-only root; writing there is not permitted.
+     * <p>
+     * Deliberately not {@link #ACCESS_DENIED}: "outside the permitted directories" is a fault in
+     * the argument, "this root is readable but not writable" is a fault in the plan - a caller
+     * should be able to branch on the difference (and read the file instead of writing it).
+     * </p>
+     */
+    String READ_ONLY = "READ_ONLY";
+
+    /**
+     * The server cannot serve the call because of its own data or configuration: a corpus
+     * file that cannot be read, a source whose model does not name itself, a required
+     * property that is not set.
+     * <p>
+     * The distinction to {@link #USER_ERROR} is who has to act: a {@code USER_ERROR} is
+     * something the caller can fix (a path it named, a value it passed), a
+     * {@code SERVER_ERROR} is not - the caller reports it to whoever runs the server.
+     * </p>
+     */
+    String SERVER_ERROR = "SERVER_ERROR";
+
     /** The document carries no style with that id/name. */
     String STYLE_UNKNOWN = "STYLE_UNKNOWN";
 

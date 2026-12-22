@@ -1,5 +1,6 @@
 package org.rogmann.mcp2sdk.python;
 
+import org.rogmann.mcp2sdk.WorkProject;
 import org.rogmann.mcp2sdk.js.JsFileSystem;
 import org.rogmann.mcp2sdk.js.JsUserRuntimeException;
 import org.rogmann.mcp2sdk.review.ReviewEntry;
@@ -1146,6 +1147,15 @@ public class PythonExecReviewService {
         } catch (RuntimeException e) {
             return finish(entry, "execError", null, StreamOutput.EMPTY, StreamOutput.EMPTY, false, null,
                     "path validation failed: " + e.getMessage(), startNanos);
+        }
+        // The process writes on operating-system level (results, __pycache__, temp files), which no
+        // tool-side check can intercept - the one writable thing that can be judged is the declared
+        // working directory, so a read-only root refuses the run here (docs/filesystem.md §7.2).
+        try {
+            WorkProject.assertWritable(cwdAbs, "python.exec");
+        } catch (WorkProject.ReadOnlyAccessException e) {
+            return finish(entry, "execError", null, StreamOutput.EMPTY, StreamOutput.EMPTY, false, null,
+                    e.getMessage(), startNanos);
         }
 
         // --- Process: explicit argument list, no shell. ---

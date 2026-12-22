@@ -54,6 +54,7 @@ import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -210,11 +211,13 @@ public class PoiToolBox {
             throw new PoiUserRuntimeException("Workbook not found (invalid handle): " + wbHandle);
         }
         Path path = PoiPaths.resolveSafePath(filePath);
+        PoiPaths.assertWritable(path, "poi.save");   // before createDirectories: no dir in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
+            FileChangeWatch.beforeWrite(path);
             try (FileOutputStream fos = new FileOutputStream(path.toFile())) {
                 wb.write(fos);
             }

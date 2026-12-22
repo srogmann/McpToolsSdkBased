@@ -10,7 +10,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 
@@ -24,40 +23,17 @@ import java.util.TreeSet;
  * {@code pdf.decodeStream()} returns.
  * </p>
  * <p>
- * Writing is gated: the module refuses {@code create} and {@code edit} unless the server was
- * started with {@code -Dmcp.js.pdfedit.readonly=false}. Reading ({@code verify}, {@code render},
- * {@code status}, {@code help}) works either way - so a deployment can hand out the checker (and
- * the rasterizer) without handing out the writer.
+ * The module never writes a file: it builds the result and hands the bytes back
+ * ({@code r.data}), the caller stores them (e.g. {@code fs.writeBytes('out.pdf', r.data)}).
+ * Whether that write is allowed is decided by the target root, not here - a read-only add-on
+ * mount refuses it with {@code READ_ONLY} ({@code docs/filesystem.md}). The former switch
+ * {@code mcp.js.pdfedit.readonly} is gone: it gated a write the module does not make.
  * </p>
  */
 public final class JsPdfEdit {
 
-    /** System property that frees the write path: {@code -Dmcp.js.pdfedit.readonly=false}. */
-    public static final String PROP_READONLY = "mcp.js.pdfedit.readonly";
-
     private JsPdfEdit() {
         // Utility class
-    }
-
-    /**
-     * Tells whether this server may write PDFs.
-     * <p>
-     * The property is read on every call and validated strictly: a value that is neither
-     * {@code true} nor {@code false} aborts with the property name and the value, because a typo
-     * must not decide whether a deployment can write files.
-     * </p>
-     * @return true when {@value #PROP_READONLY} is {@code false}
-     */
-    public static boolean isWriteEnabled() {
-        String raw = System.getProperty(PROP_READONLY, "false").trim().toLowerCase(Locale.ROOT);
-        if (raw.equals("true")) {
-            return false;
-        }
-        if (raw.equals("false")) {
-            return true;
-        }
-        throw new PdfEditException("readonly", "the property " + PROP_READONLY + " reads '" + raw
-                + "'", "set it to true (the default, writing disabled) or false (writing allowed)");
     }
 
     // -------------------------------------------------------------------
@@ -71,7 +47,6 @@ public final class JsPdfEdit {
      * @return the answer
      */
     public static Map<String, Object> create(Object ops, PdfEditOptions options) {
-        requireWriteAccess();
         return PdfEditDoc.create(ops, options);
     }
 
@@ -83,7 +58,6 @@ public final class JsPdfEdit {
      * @return the answer
      */
     public static Map<String, Object> edit(String filePath, Object ops, PdfEditOptions options) {
-        requireWriteAccess();
         Source source = read(filePath);
         return PdfEditDoc.edit(source.displayName(), source.data(), ops, options);
     }
@@ -96,7 +70,6 @@ public final class JsPdfEdit {
      * @return the answer
      */
     public static Map<String, Object> edit(byte[] data, Object ops, PdfEditOptions options) {
-        requireWriteAccess();
         return PdfEditDoc.edit(name(null), data, ops, options);
     }
 
@@ -110,7 +83,6 @@ public final class JsPdfEdit {
      */
     public static Map<String, Object> edit(byte[] data, String displayName, Object ops,
                                            PdfEditOptions options) {
-        requireWriteAccess();
         return PdfEditDoc.edit(name(displayName), data, ops, options);
     }
 
@@ -168,7 +140,7 @@ public final class JsPdfEdit {
     // -------------------------------------------------------------------
 
     /**
-     * The module's status: what it is, whether it may write, and every budget it obeys.
+     * The module's status: what it is, where its result goes, and every budget it obeys.
      * @return the status map
      */
     public static Map<String, Object> status() {
@@ -180,17 +152,11 @@ public final class JsPdfEdit {
                 + " flatten an interactive form, merge another document, embed a TrueType font,"
                 + " verify the result with the project's own reader, and render a page as a"
                 + " bitmap (PNG/JPEG, PDFBox) so a caller can look at it");
-        // status() must answer even when the property is broken - that is when it is called.
-        boolean writeEnabled;
-        try {
-            writeEnabled = isWriteEnabled();
-        } catch (PdfEditException e) {
-            writeEnabled = false;
-            map.put("propertyError", e.getMessage());
-        }
-        map.put("readonly", !writeEnabled);
-        map.put("writeEnabled", writeEnabled);
-        map.put("property", PROP_READONLY);
+        // The module builds bytes, it never stores them: the caller decides where, and the access
+        // rule of that target decides whether (docs/filesystem.md). Naming that here saves the
+        // reader from looking for a switch that no longer exists.
+        map.put("storage", "the caller stores the result: fs.writeBytes(path, r.data) - a write into"
+                + " a read-only add-on mount is refused with READ_ONLY");
         map.put("ops", new ArrayList<Object>(PdfEditOps.IMPLEMENTED));
         List<Object> planned = new ArrayList<>();
         for (Map.Entry<String, String> entry : PdfEditOps.PLANNED.entrySet()) {
@@ -702,8 +668,11 @@ public final class JsPdfEdit {
             ERRORS carry [code: …] and a hint: encrypted, broken, unsupported, out-of-range,
             imbalanced (a cut would break BT/ET, q/Q or BMC/EMC), orphans (refs:'error' found a
             pointer), unknown-field (form.fill: the name is not in the form), xfa (the form's
-            fields live in the /XFA packet), usage, limit, readonly. `readonly` means the server runs without
-            -Dmcp.js.pdfedit.readonly=false; verify/render/status/help work there either way.
+            fields live in the /XFA packet), usage, limit.
+
+            STORING THE RESULT: the module never writes a file. The answer carries the bytes
+            (r.data) and the caller stores them - fs.writeBytes('out.pdf', r.data) - and a write
+            into a read-only add-on mount is refused there with the code READ_ONLY.
 
             OBJECT NUMBERS: a full save writes the objects in traversal order (PDFBox), so the
             numbers of the result differ from the input - `changed[].objNum` names the input
@@ -746,17 +715,5 @@ public final class JsPdfEdit {
 
     private static String name(String displayName) {
         return displayName == null || displayName.isBlank() ? "<bytes>" : displayName;
-    }
-
-    /**
-     * Refuses the write path when the module is read-only.
-     */
-    private static void requireWriteAccess() {
-        if (!isWriteEnabled()) {
-            throw new PdfEditException("readonly", "writing is disabled (property "
-                    + PROP_READONLY + " is true)",
-                    "start the server with -Dmcp.js.pdfedit.readonly=false to enable"
-                            + " create() and edit(); verify() works without it");
-        }
     }
 }

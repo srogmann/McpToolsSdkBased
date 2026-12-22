@@ -38,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import org.rogmann.mcp2sdk.Access;
 import org.rogmann.mcp2sdk.WorkProject;
 import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.Logger;
@@ -56,10 +57,12 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>Paths are resolved relative to the project base directory.</li>
  *   <li>Parent-directory traversal ({@code ..}) and absolute paths outside the base are rejected.</li>
- *   <li>Optionally configured add-on directories (see {@link org.rogmann.mcp2sdk.WorkProject},
+ *   <li>Optionally configured add-on directories (see {@link WorkProject},
  *       system property {@code IDE_PROJECT_ADDON_DIR.N}) are addressed with a
  *       {@code /addonName/...} prefix; they are validated like the base directory (containment
- *       and symbolic-link checks per mount).</li>
+ *       and symbolic-link checks per mount) and may be read-only
+ *       ({@code IDE_PROJECT_ADDON_ACCESS.N=ro}, or {@code IDE_PROJECT_ACCESS=ro} for all roots) -
+ *       then every write path refuses with {@link JsErrorCode#READ_ONLY}.</li>
  *   <li>Symbolic links are only followed if the real path stays inside the selected directory.</li>
  *   <li>Results and error messages contain only relative (or add-on-prefixed) paths, never absolute paths.</li>
  *   <li>Error messages abbreviate long paths and long arguments (see {@link #MESSAGE_ECHO_LIMIT}),
@@ -253,6 +256,74 @@ public class JsFileSystem {
     }
 
     /**
+     * Refuses a write into a read-only root (see {@code docs/filesystem.md}).
+     * <p>
+     * Called <em>before</em> the side effect - and before missing parent directories are
+     * created, so that no empty directory appears in a read-only root. This is the one seam the
+     * js modules share with the MCP file tools; the {@link WorkProject} exception is translated
+     * here into a {@link JsUserRuntimeException} carrying {@link JsErrorCode#READ_ONLY}, because
+     * {@code WorkProject} must not depend on the js package and a script has to be able to
+     * branch on the code.
+     * </p>
+     * @param path the already resolved path that is about to be written
+     * @param operation the refusing call, e.g. {@code fs.writeFile}
+     * @throws JsUserRuntimeException with code {@code READ_ONLY} if the root is read-only
+     */
+    public static void assertWritable(Path path, String operation) {
+        try {
+            WorkProject.assertWritable(path, operation);
+        } catch (WorkProject.ReadOnlyAccessException e) {
+            throw new JsUserRuntimeException(JsErrorCode.READ_ONLY, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Refuses an operation that would hit a mount itself instead of something below it.
+     * <p>
+     * A mount is created by the configuration ({@code IDE_PROJECT_ADDON_DIR.N}) and removed by
+     * it; {@code rm("/repository")} would otherwise delete the mount - or, worse, its contents -
+     * and {@code mkdir("/repository")} would claim to have created what is configured. This
+     * applies to a writable mount too, so it is a separate check from {@link #assertWritable}.
+     * </p>
+     * @param path the resolved path
+     * @param operation the refusing call, e.g. {@code fs.rm}
+     * @throws JsUserRuntimeException with code {@code ARGUMENT_INVALID} if the path is a mount
+     */
+    private static void assertNotMountRoot(Path path, String operation) {
+        if (!WorkProject.isRoot(path)) {
+            return;
+        }
+        throw new JsUserRuntimeException(JsErrorCode.ARGUMENT_INVALID,
+                "Access denied: '" + toRelative(path) + "' is a mount root and can be neither"
+                        + " created nor removed (" + operation + "); work below it instead.");
+    }
+
+    /**
+     * Refuses a move between two different mounts.
+     * <p>
+     * A move across mounts is a copy plus a delete in one unobserved step - it would write into
+     * the target mount and delete in the source mount at the same time, so neither the access
+     * check nor {@code FileChangeWatch} sees two separate operations. Copy and delete are two
+     * calls, each judged on its own.
+     * </p>
+     * @param src the resolved source path
+     * @param dst the resolved target path
+     * @param operation the refusing call, e.g. {@code fs.rename}
+     * @throws JsUserRuntimeException with code {@code ARGUMENT_INVALID} across a mount boundary
+     */
+    private static void assertSameMount(Path src, Path dst, String operation) {
+        Path srcRoot = WorkProject.rootPathOf(src);
+        Path dstRoot = WorkProject.rootPathOf(dst);
+        if (srcRoot != null && srcRoot.equals(dstRoot)) {
+            return;
+        }
+        throw new JsUserRuntimeException(JsErrorCode.ARGUMENT_INVALID,
+                "Access denied: moving '" + toRelative(src) + "' to '" + toRelative(dst)
+                        + "' would cross a mount boundary (" + operation
+                        + "); copy the file and delete the source in two calls instead.");
+    }
+
+    /**
      * Returns the given path relative to its mount with forward slashes.
      * <p>
      * Paths inside the project base directory are rendered without a prefix (e.g.
@@ -260,28 +331,38 @@ public class JsFileSystem {
      * mount prefix (e.g. {@code /repository/org/slf4j/...}) so that results can be passed
      * back as inputs. Never exposes an absolute path to the caller.
      * </p>
+     * <p>
+     * The root is chosen by the <b>longest matching prefix</b> - the same rule the access
+     * decision uses. Otherwise an add-on inside the project directory would come back
+     * prefix-less, be handed on as a project path, and be judged differently when it is passed
+     * in again: the result would not be readable back into the same call.
+     * </p>
      * @param path an absolute path inside a permitted directory
      * @return relative path (or ".". for the base directory itself)
      */
     public static String toRelative(Path path) {
         Path base = getBasePath();
-        // Project-base paths keep the previous, prefix-less representation.
+        Path root = null;
+        String mountName = null;
         if (path.startsWith(base)) {
-            String s = base.relativize(path).toString().replace('\\', '/');
-            return s.isEmpty() ? "." : s;
+            root = base;
         }
-        // Add-on paths are rendered with their mount prefix.
         for (Map.Entry<String, Path> mount : addonMounts().entrySet()) {
             Path addonRoot = mount.getValue();
-            if (path.startsWith(addonRoot)) {
-                String s = addonRoot.relativize(path).toString().replace('\\', '/');
-                String prefix = "/" + mount.getKey();
-                return s.isEmpty() ? prefix : prefix + "/" + s;
+            if (path.startsWith(addonRoot)
+                    && (root == null || addonRoot.getNameCount() > root.getNameCount())) {
+                root = addonRoot;
+                mountName = mount.getKey();
             }
         }
-        // Safety fallback (should not happen after resolveSafePath).
-        String s = base.relativize(path).toString().replace('\\', '/');
-        return s.isEmpty() ? "." : s;
+        if (root == null) {
+            root = base;   // safety fallback (should not happen after resolveSafePath).
+        }
+        String relative = root.relativize(path).toString().replace('\\', '/');
+        if (mountName == null) {
+            return relative.isEmpty() ? "." : relative;
+        }
+        return relative.isEmpty() ? "/" + mountName : "/" + mountName + "/" + relative;
     }
 
     /**
@@ -298,6 +379,64 @@ public class JsFileSystem {
      */
     public static String toRelativeForMessage(Path path) {
         return abbreviateForMessage(toRelative(path));
+    }
+
+    /**
+     * Removes the absolute project base directory from a text a module produced - an exception
+     * message, a warning, a metadata value - so that no tool result names an absolute path.
+     * <p>
+     * Tool results and error messages carry paths <em>relative</em> to the project base
+     * directory; the only exception is {@code get_info}, which names the anchor once
+     * ({@code WorkProject}, {@code IDE_PROJECT_HIDE_BASE_PATH}). Messages of the file-reading
+     * modules are built from absolute {@link Path}s, so they are rendered through this method
+     * where they cross into a result: every occurrence of the base directory is dropped (a path
+     * below it stays as it is), and a remaining occurrence becomes {@code "."}.
+     * </p>
+     * <p>
+     * Never throws: without a usable base directory the text is returned unchanged - a message
+     * must not turn into a second error.
+     * </p>
+     *
+     * @param text the text, may be {@code null}
+     * @return the text without the absolute base directory
+     */
+    public static String hideBasePath(String text) {
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        Path base;
+        try {
+            base = getBasePath();
+        } catch (RuntimeException e) {
+            // No base directory (or a broken configuration): nothing to make relative.
+            return text;
+        }
+        String absolute = base.toString();
+        String result = text
+                .replace(absolute + "/", "")
+                .replace(absolute + "\\", "")
+                .replace(absolute, ".");
+        if (!result.equals(text)) {
+            LOG.debug("Rendered a message without the absolute base directory");
+        }
+        return result;
+    }
+
+    /**
+     * Applies {@link #hideBasePath(String)} to every entry of a list of messages.
+     *
+     * @param messages the messages, may be {@code null}
+     * @return the messages without absolute base paths, or {@code null}
+     */
+    public static List<String> hideBasePaths(List<String> messages) {
+        if (messages == null) {
+            return null;
+        }
+        List<String> result = new ArrayList<>(messages.size());
+        for (String message : messages) {
+            result.add(hideBasePath(message));
+        }
+        return result;
     }
 
     /**
@@ -1540,6 +1679,59 @@ public class JsFileSystem {
     }
 
     /**
+     * One directory entry with its type, as returned by {@link #readdirEntries(String)}.
+     * <p>
+     * This is the Java side of a Node.js {@code Dirent}: the name plus the three type
+     * predicates of {@code fs.readdirSync(path, {withFileTypes: true})}. The type is read
+     * from the entry's own attributes <em>without</em> following symbolic links - a link is
+     * {@code isSymbolicLink} and neither a file nor a directory, the same rule
+     * {@link #stat(String)} applies.
+     * </p>
+     * @param name entry name without any directory part
+     * @param isFile true for a regular file (a symlink to a file is false)
+     * @param isDirectory true for a directory (a symlink to a directory is false)
+     * @param isSymbolicLink true if the entry itself is a symbolic link
+     */
+    public record DirEntry(String name, boolean isFile, boolean isDirectory, boolean isSymbolicLink) {
+    }
+
+    /**
+     * Lists the entries of a directory with their type (sorted by name).
+     * <p>
+     * The counterpart of {@link #readdir(String)} for callers that need to know what an entry
+     * <em>is</em> without a second call per entry. Attributes are read with
+     * {@link LinkOption#NOFOLLOW_LINKS}, so a symbolic link is reported as a link and is never
+     * traversed.
+     * </p>
+     * @param dirPath path relative to the base directory (e.g. "." for the base)
+     * @return sorted list of entries (names and type)
+     * @throws JsUserRuntimeException if the path is not a directory or an I/O error occurs
+     */
+    public static List<DirEntry> readdirEntries(String dirPath) {
+        Path dir = resolveSafePath(dirPath);
+        if (!Files.isDirectory(dir)) {
+            throw new JsUserRuntimeException("Not a directory: " + toRelativeForMessage(dir));
+        }
+        List<DirEntry> entries = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path entry : stream) {
+                // readAttributes on an entry that vanished in the meantime throws - the listing
+                // then fails with the message below instead of silently dropping the entry.
+                BasicFileAttributes attrs = Files.readAttributes(entry, BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS);
+                Path fileName = entry.getFileName();
+                entries.add(new DirEntry(fileName != null ? fileName.toString() : ".",
+                        attrs.isRegularFile(), attrs.isDirectory(), attrs.isSymbolicLink()));
+            }
+        } catch (IOException e) {
+            LOG.error("Failed to list directory: " + dir, e);
+            throw new JsUserRuntimeException("Failed to list directory: " + toRelativeForMessage(dir), e);
+        }
+        entries.sort(Comparator.comparing(DirEntry::name));
+        return entries;
+    }
+
+    /**
      * Lists the entries of a directory as relative paths (sorted alphabetically).
      * @param dirPath path relative to the base directory (e.g. "." for the base)
      * @return sorted list of relative paths (e.g. "sub/a.txt")
@@ -1666,6 +1858,7 @@ public class JsFileSystem {
         String policy = normalizeErrorPolicy(errors);
         Path path = resolveSafePath(filePath);
         byte[] data = encode(content, cs, policy, toRelative(path));
+        assertWritable(path, "fs.writeFile");   // before createDirectories: no directory in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null) {
@@ -1720,6 +1913,7 @@ public class JsFileSystem {
         String policy = normalizeErrorPolicy(errors);
         Path path = resolveSafePath(filePath);
         byte[] data = encode(content, cs, policy, toRelative(path));
+        assertWritable(path, "fs.appendFile");   // before createDirectories: no directory in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null) {
@@ -1736,10 +1930,12 @@ public class JsFileSystem {
     /**
      * Creates a directory (including missing parent directories).
      * @param dirPath path relative to the base directory
-     * @throws JsUserRuntimeException if an I/O error occurs
+     * @throws JsUserRuntimeException if the path is read-only, is a mount root or an I/O error occurs
      */
     public static void mkdir(String dirPath) {
         Path dir = resolveSafePath(dirPath);
+        assertNotMountRoot(dir, "fs.mkdir");
+        assertWritable(dir, "fs.mkdir");
         try {
             Files.createDirectories(dir);
         } catch (IOException e) {
@@ -1751,11 +1947,19 @@ public class JsFileSystem {
     /**
      * Deletes a file or a directory (recursively).
      * Symbolic links are deleted as links, their targets are never followed.
+     * <p>
+     * Every deleted file is announced to {@link FileChangeWatch} (kind {@code deleted}) before it
+     * is gone - that is where the Maven guard picks up the previous content of a {@code pom.xml}
+     * it will have to compare against. Directories are not announced: they carry no content.
+     * </p>
      * @param filePath path relative to the base directory
-     * @throws JsUserRuntimeException if the path does not exist or an I/O error occurs
+     * @throws JsUserRuntimeException if the path is read-only, is a mount root, does not exist or
+     *         an I/O error occurs
      */
     public static void rm(String filePath) {
         Path path = resolveSafePath(filePath);
+        assertNotMountRoot(path, "fs.rm");
+        assertWritable(path, "fs.rm");
         if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             throw new JsUserRuntimeException("Path does not exist: " + toRelativeForMessage(path));
         }
@@ -1764,6 +1968,9 @@ public class JsFileSystem {
                 try (var stream = Files.walk(path)) {
                     stream.sorted(Comparator.reverseOrder()).forEach(p -> {
                         try {
+                            if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                                FileChangeWatch.beforeDelete(p);   // the content is lost now
+                            }
                             Files.deleteIfExists(p);
                         } catch (IOException ex) {
                             throw new UncheckedIOException(ex);
@@ -1771,6 +1978,7 @@ public class JsFileSystem {
                     });
                 }
             } else {
+                FileChangeWatch.beforeDelete(path);
                 Files.delete(path);
             }
         } catch (IOException e) {
@@ -1782,13 +1990,24 @@ public class JsFileSystem {
     /**
      * Moves / renames a file or directory.
      * Missing parent directories of the target are created automatically.
+     * <p>
+     * A move writes on both sides: into the target and in the source's directory (its name is
+     * gone). So both must be writable, no side may be a mount root, and both must lie in the
+     * same mount - a move across mounts is a copy plus a delete.
+     * </p>
      * @param sourcePath source path relative to the base directory
      * @param targetPath target path relative to the base directory
-     * @throws JsUserRuntimeException if the source does not exist or an I/O error occurs
+     * @throws JsUserRuntimeException if the source does not exist, a side is read-only or a mount
+     *         root, the move crosses mounts, or an I/O error occurs
      */
     public static void rename(String sourcePath, String targetPath) {
         Path src = resolveSafePath(sourcePath);
         Path dst = resolveSafePath(targetPath);
+        assertNotMountRoot(src, "fs.rename");
+        assertNotMountRoot(dst, "fs.rename");
+        assertWritable(src, "fs.rename");   // the source name is gone afterwards
+        assertSameMount(src, dst, "fs.rename");
+        assertWritable(dst, "fs.rename");
         if (!Files.exists(src, LinkOption.NOFOLLOW_LINKS)) {
             throw new JsUserRuntimeException("Source does not exist: " + toRelativeForMessage(src));
         }
@@ -1809,13 +2028,20 @@ public class JsFileSystem {
     /**
      * Copies a file.
      * Missing parent directories of the target are created automatically.
+     * <p>
+     * Only the target is checked: reading is allowed everywhere, writing is not. A copy out of a
+     * read-only mount is therefore the intended export (a JAR into the project); a copy into one
+     * is refused. Across mounts is fine - a copy adds, it does not move.
+     * </p>
      * @param sourcePath source path relative to the base directory
      * @param targetPath target path relative to the base directory
-     * @throws JsUserRuntimeException if the source does not exist or an I/O error occurs
+     * @throws JsUserRuntimeException if the source does not exist, the target is read-only or an
+     *         I/O error occurs
      */
     public static void copyFile(String sourcePath, String targetPath) {
         Path src = resolveSafePath(sourcePath);
         Path dst = resolveSafePath(targetPath);
+        assertWritable(dst, "fs.copyFile");
         if (!Files.isRegularFile(src)) {
             throw new JsUserRuntimeException("Source file does not exist: " + toRelativeForMessage(src));
         }
@@ -1961,6 +2187,7 @@ public class JsFileSystem {
             throw new IllegalArgumentException("data must not be null");
         }
         Path path = resolveSafePath(filePath);
+        assertWritable(path, "fs.writeBytes");   // before createDirectories: no directory in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null) {
@@ -2012,6 +2239,7 @@ public class JsFileSystem {
                     + " (fs.writeBytes(path, data, offset) patches an EXISTING file at an offset;"
                     + " to create a new file use fs.writeBytes(path, data) without an offset)");
         }
+        assertWritable(path, "fs.writeBytes");   // a patch is a write, exactly like an overwrite
         FileChangeWatch.beforeWrite(path, FileChangeWatch.Kind.MODIFIED);
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
             long fileSize = channel.size();
@@ -2215,18 +2443,37 @@ public class JsFileSystem {
                     fs.listFiles("/repository")                 - list the add-on root
                     fs.readdir("/repository/org/slf4j")         - list a subdirectory
                     fs.readBytes("/repository/....jar", 0, 64)  - inspect a binary JAR
+                A mount can be large (a Maven repository has tens of thousands of files): a
+                recursive scan over it is possible but expensive, so narrow it down, e.g.
+                    search.grep(/pattern/, "/repository",
+                                {recursive: true, exclude: ["**/*-sources.jar"]})
+                There is no automatic exclude: a search that silently omits sources would answer
+                a different question than the one asked.
                 Add-on mounts are validated like the base directory. Available add-on folders:
                 """);
         Map<String, String> addons = WorkProject.listAddons();
         if (addons.isEmpty()) {
             sb.append("                    (none configured)\n");
         } else {
+            boolean anyReadOnly = false;
             for (Map.Entry<String, String> addon : addons.entrySet()) {
                 sb.append("                    /").append(addon.getKey());
                 if (addon.getValue() != null && !addon.getValue().isBlank()) {
                     sb.append(" - ").append(addon.getValue());
                 }
+                if (WorkProject.addonAccess(addon.getKey()) == Access.RO) {
+                    sb.append(" (read-only)");
+                    anyReadOnly = true;
+                }
                 sb.append('\n');
+            }
+            if (anyReadOnly) {
+                sb.append("""
+                        A mount marked '(read-only)' is readable but not writable: every write path
+                        refuses with the error code READ_ONLY (fs.writeFile, fs.rm, fs.mkdir, poi.save,
+                        ...). Write into the project directory instead - reading, listing, searching and
+                        disassembling below the mount work unchanged.
+                        """);
             }
         }
         sb.append("""
@@ -2271,9 +2518,26 @@ public class JsFileSystem {
                     r.close()                             - close the reader early
 
                 --- List / inspect ---
-                fs.readdir(path)                          - List entry NAMES of a directory (default "."):
+                fs.readdir(path[, {withFileTypes: true}])
+                                                          - List entry NAMES of a directory (default "."):
                                                              ["lib", "modules.json"] - no directory
                                                              part, nothing to strip.
+                                                             With {withFileTypes: true} the array holds
+                                                             Node.js-style Dirent objects instead of
+                                                             names - name plus THREE METHODS (call them
+                                                             with parentheses, they are not booleans):
+                                                               fs.readdirSync(".", {withFileTypes: true})
+                                                                 .filter(e => e.isDirectory())
+                                                                 .map(e => e.name)
+                                                             e.name, e.isFile(), e.isDirectory(),
+                                                             e.isSymbolicLink(). A symlink is reported
+                                                             as isSymbolicLink true and is NOT followed
+                                                             (isFile/isDirectory are then false) - like
+                                                             fs.stat(). That array is read-only: copy
+                                                             it before sorting (Array.from(entries)).
+                                                             {recursive: true} is rejected (one level;
+                                                             recurse yourself or use the
+                                                             find_files_by_glob tool).
                 fs.listFiles(path)                        - List entries as paths RELATIVE TO THE BASE
                                                              DIRECTORY (not to `path`!):
                                                              fs.listFiles("src") -> ["src/main", "src/test"].

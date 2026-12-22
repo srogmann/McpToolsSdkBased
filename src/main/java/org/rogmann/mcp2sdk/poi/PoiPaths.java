@@ -1,6 +1,9 @@
 package org.rogmann.mcp2sdk.poi;
 
 import org.rogmann.mcp2sdk.WorkProject;
+import org.rogmann.mcp2sdk.js.JsErrorCode;
+import org.rogmann.mcp2sdk.js.JsFileSystem;
+import org.rogmann.mcp2sdk.js.JsUserRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -12,14 +15,16 @@ import java.util.Map;
  * File-path resolution for the POI toolboxes (xlsx/docx/pptx).
  * <p>
  * All three namespaces read and write inside the same project base directory, so they share
- * one rule set: a relative path is resolved against that directory, {@code ".."} may not leave
- * it, and the add-on mount syntax {@code /addonName/...} addresses the read-only add-on folders.
+ * one rule set - and it is no longer a second one: {@link #resolveSafePath(String)} delegates to
+ * {@link JsFileSystem#resolveSafePath(String)}, so a path means the same thing in {@code poi},
+ * {@code docx}, {@code pptx} and {@code fs} (same mount syntax, same traversal rules, same
+ * symbolic-link check). Two policies for the same question drift apart; the earlier copy here
+ * lacked the link check while claiming read-only add-on folders in its javadoc.
  * </p>
  * <p>
- * This used to live inside {@link PoiToolBox}, which meant that {@code docx} and {@code pptx}
- * asked the <em>xlsx</em> toolbox for every path they touched - a dependency of two toolboxes on
- * the third one for something that is not about spreadsheets. Same reasoning as
- * {@link PoiColorUtil} and {@link PoiJsArgs}.
+ * {@link #assertWritable(Path, String)} is the one place the three toolboxes ask whether the
+ * target may be written, translating the shared {@link WorkProject} exception into this package's
+ * error type.
  * </p>
  */
 public final class PoiPaths {
@@ -53,44 +58,40 @@ public final class PoiPaths {
     }
 
     /**
-     * Resolves a file path against the base directory and validates it.
-     * @param filePath relative path (or absolute within base directory)
+     * Resolves a file path with the shared rules of {@link JsFileSystem#resolveSafePath(String)}.
+     * <p>
+     * The exception is translated into this package's type so that a caller of {@code poi},
+     * {@code docx} or {@code pptx} sees the same error kind it saw before; the code
+     * ({@link JsErrorCode}) travels unchanged.
+     * </p>
+     * @param filePath relative path (or {@code /addonName/...})
      * @return the resolved absolute path
-     * @throws PoiUserRuntimeException if the path is invalid or outside the base directory
+     * @throws PoiUserRuntimeException if the path is invalid or outside the permitted directory
      */
     public static Path resolveSafePath(String filePath) {
-        if (filePath == null || filePath.isBlank()) {
-            throw new PoiUserRuntimeException("File path must not be empty.");
+        try {
+            return JsFileSystem.resolveSafePath(filePath);
+        } catch (JsUserRuntimeException e) {
+            throw new PoiUserRuntimeException(e.getCode(), e.getMessage(), e);
         }
-        // Add-on mount syntax: "/addonName/path/within/addon"
-        if (filePath.startsWith("/")) {
-            int firstSlash = filePath.indexOf('/', 1);
-            if (firstSlash > 1) {
-                String addonName = filePath.substring(1, firstSlash);
-                Path addonRoot = WorkProject.addonPath(addonName);
-                if (addonRoot != null) {
-                    String remainder = filePath.substring(firstSlash);
-                    String rel = remainder.startsWith("/") ? remainder.substring(1) : remainder;
-                    Path resolved = addonRoot.resolve(rel).normalize();
-                    if (!resolved.startsWith(addonRoot)) {
-                        LOG.warn("Path traversal attempt in add-on '{}': filePath='{}'", addonName, filePath);
-                        throw new PoiUserRuntimeException(
-                                "Access denied: the specified path is not within the permitted add-on directory.");
-                    }
-                    return resolved;
-                }
-                throw new PoiUserRuntimeException("Add-on directory not configured: '" + addonName
-                        + "'. Available add-ons: " + String.join(", ", WorkProject.addonNames()));
-            }
+    }
+
+    /**
+     * Refuses a write into a read-only root.
+     * <p>
+     * The single seam for all three POI toolboxes: the shared decision lives in
+     * {@link WorkProject#assertWritable(Path, String)}, the error type is this package's
+     * ({@link PoiUserRuntimeException} carries {@link JsErrorCode#READ_ONLY}).
+     * </p>
+     * @param path the already resolved path that is about to be written
+     * @param operation the refusing call, e.g. {@code poi.save}
+     * @throws PoiUserRuntimeException with code {@code READ_ONLY} if the root is read-only
+     */
+    public static void assertWritable(Path path, String operation) {
+        try {
+            WorkProject.assertWritable(path, operation);
+        } catch (WorkProject.ReadOnlyAccessException e) {
+            throw new PoiUserRuntimeException(JsErrorCode.READ_ONLY, e.getMessage(), e);
         }
-        Path basePath = getBasePath();
-        // Normalize to prevent path traversal
-        Path resolved = basePath.resolve(filePath).normalize();
-        if (!resolved.startsWith(basePath)) {
-            LOG.warn("Path traversal attempt detected: filePath='{}' resolved to '{}'", filePath, resolved);
-            throw new PoiUserRuntimeException(
-                    "Access denied: the specified path is not within the permitted directory.");
-        }
-        return resolved;
     }
 }

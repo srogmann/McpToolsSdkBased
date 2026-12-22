@@ -2,6 +2,7 @@ package org.rogmann.mcp2sdk.chat;
 
 import org.rogmann.mcp2sdk.ToolRegistry;
 import org.rogmann.mcp2sdk.ToolSpecWithState;
+import org.rogmann.mcp2sdk.WorkProject;
 import org.rogmann.mcp2sdk.agent.ChatContextStore;
 import org.rogmann.mcp2sdk.util.SseRahmen;
 import org.rogmann.mcp2sdk.utils.LlmUsage;
@@ -121,7 +122,7 @@ public class WebUiProxy {
      * (keep in sync with {@code McpConfig.populateToolRegistry}).
      */
     private static final Set<String> FILE_TOOL_NAMES = Set.of(
-            "create_new_file", "get_file_text_by_path", "edit_file_tool", "find_files_by_glob");
+            "create_new_file", "get_file_text_by_path", "edit_file_tool", "find_files_by_glob", "javascript");
 
     /** Backend vLLM */
     private static final String BACKEND_VLLM = "vllm";
@@ -315,12 +316,22 @@ public class WebUiProxy {
     }
 
     /**
+     * Whether an absolute project path may be named in the {@code get_info} result
+     * ({@link WorkProject#projectBasePathVisible()}, asked once at construction: the rule and
+     * its property belong to {@link WorkProject}, which owns the project configuration).
+     * <p>Filled in the constructor, so a misconfigured switch aborts the start instead of
+     * failing somewhere in the middle of a tool call.</p>
+     */
+    private final boolean projectBasePathVisible;
+
+    /**
      * Constructor with JsonMapper (Jackson 3)
      */
     public WebUiProxy() {
         // Jackson 3: ObjectMapper is immutable, must be created via Builder
         this.jsonMapper = JsonMapper.builder().build();
         this.responseLogFormat = new ResponseLogFormat(this.jsonMapper);
+        this.projectBasePathVisible = WorkProject.projectBasePathVisible();
     }
 
     /**
@@ -624,23 +635,29 @@ public class WebUiProxy {
     public ResponseEntity<String> executeTool(@RequestBody String requestBody) {
         LOG.info("{} POST /chat/tools", LocalDateTime.now());
 
-        String error;
+        String toolName;
         try {
             JsonNode root = jsonMapper.readTree(requestBody);
-            String toolName = root == null || !root.hasNonNull("tool")
+            toolName = root == null || !root.hasNonNull("tool")
                     ? null : root.get("tool").asText();
-            if (toolName == null || toolName.isBlank()) {
-                error = "missing 'tool' in request body";
-            } else if (TOOL_GET_INFO.equals(toolName)) {
-                return toolResult(buildGetInfoResult());
-            } else {
-                error = "unknown tool: " + toolName;
-            }
         } catch (RuntimeException e) {
             LOG.error("Error processing tool request body: {}", requestBody, e);
-            error = "invalid request body";
+            return toolResultError("invalid request body");
         }
-        return toolResultError(error);
+        if (toolName == null || toolName.isBlank()) {
+            return toolResultError("missing 'tool' in request body");
+        }
+        if (!TOOL_GET_INFO.equals(toolName)) {
+            return toolResultError("unknown tool: " + toolName);
+        }
+        try {
+            return toolResult(buildGetInfoResult());
+        } catch (RuntimeException e) {
+            // A configuration problem (e.g. an unparsable IDE_PROJECT_DIR) is not a bad request
+            // body: name the failing tool, otherwise the reader is sent looking at the JSON.
+            LOG.error("Error executing server tool '{}'", TOOL_GET_INFO, e);
+            return toolResultError("error in " + TOOL_GET_INFO + ": " + e.getMessage());
+        }
     }
 
     /** Wraps a plain text result in the Web UI's OK shape (see {@link #executeTool(String)}). */
@@ -676,25 +693,31 @@ public class WebUiProxy {
      */
     private String buildGetInfoDescription() {
         List<String> fileTools = activeFileToolNames();
+        // The project line is announced only while it is actually served (see the switch).
+        String projectNote = projectBasePathVisible
+                ? " The result names the absolute project directory the file tools work in."
+                : "";
         if (fileTools.isEmpty()) {
             return "Get runtime info: operating system name and the MCP tools that are currently"
                     + " active. Note: no local file access is available in this environment"
-                    + " (no file tool is active).";
+                    + " (no file tool is active)." + projectNote;
         }
         return "Get runtime info: operating system name and the MCP tools that are currently"
                 + " active. Local file access is available through the MCP file tools: "
                 + String.join(", ", fileTools)
                 + ". May call when the user asks about the OS, local files or the tools"
-                + " available in this environment.";
+                + " available in this environment." + projectNote;
     }
 
     /**
-     * Builds the plain text result of a get_info call: OS line, active MCP tools and - only
-     * while a file tool is active - the local file access note.
+     * Builds the plain text result of a get_info call: OS line, project directory (unless
+     * suppressed), active MCP tools and - only while a file tool is active - the local file
+     * access note.
      */
     private String buildGetInfoResult() {
         StringBuilder sb = new StringBuilder();
         sb.append("os: ").append(describeOs()).append('\n');
+        appendProjectLine(sb);
         sb.append("active MCP tools: ").append(String.join(", ", activeToolNames())).append('\n');
         List<String> fileTools = activeFileToolNames();
         if (fileTools.isEmpty()) {
@@ -704,6 +727,31 @@ public class WebUiProxy {
                     .append(String.join(", ", fileTools));
         }
         return sb.toString();
+    }
+
+    /**
+     * Appends the {@code project:} line - the absolute base directory every file tool works in.
+     *
+     * <p>This is the single place where an absolute path is handed to the model, and only
+     * because the caller cannot derive it: every other result and every error message carries
+     * paths relative to this anchor, and {@code fs.baseDir()} is the only in-script way to ask
+     * for it. Path and permission both come from {@link WorkProject} - the class that owns the
+     * project configuration - so this result cannot name a directory that differs from the one
+     * the tools use. Left out (no line at all, not {@code project: null}) while absolute paths
+     * must not be shown and while no project directory is configured; the rest of the answer
+     * stays valid in both cases.</p>
+     *
+     * @param sb the result text to append to
+     */
+    private void appendProjectLine(StringBuilder sb) {
+        if (!projectBasePathVisible) {
+            return;
+        }
+        Path projectBase = WorkProject.projectBasePath();
+        if (projectBase == null) {
+            return;
+        }
+        sb.append("project: ").append(projectBase).append('\n');
     }
 
     /**

@@ -48,6 +48,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -188,11 +189,13 @@ public class PptxToolBox {
             throw new PoiUserRuntimeException("Presentation not found (invalid handle): " + showHandle);
         }
         Path path = PoiPaths.resolveSafePath(filePath);
+        PoiPaths.assertWritable(path, "pptx.save");   // before createDirectories: no dir in a ro root
         try {
             Path parent = path.getParent();
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
+            FileChangeWatch.beforeWrite(path);
             try (FileOutputStream fos = new FileOutputStream(path.toFile())) {
                 show.write(fos);
             }

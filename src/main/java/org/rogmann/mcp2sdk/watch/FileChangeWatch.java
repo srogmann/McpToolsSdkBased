@@ -19,13 +19,13 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * The one place that knows this server wrote something into a project.
  *
- * <h2>Why this is a class and not eight call sites</h2>
+ * <h2>Why this is a class and not a call in every write path</h2>
  * <p>
  * Step 2 of the Maven guard needed "announce the content before it is lost" at every write path
  * (see {@code docs/maven-guard.md}). Putting a {@code PomWatch} call into {@code fs.writeFile},
  * {@code fs.copyFile}, {@code create_new_file} and the rest works, but it says the wrong thing:
  * those paths do not care about Maven, they care about <em>changing files</em>. Three separate
- * wishes arrive at the same eight places -
+ * wishes arrive at the same write paths -
  * </p>
  * <ul>
  *   <li>the Maven guard wants the previous content, so an approval can show a diff;</li>
@@ -34,19 +34,25 @@ import java.util.concurrent.locks.ReentrantLock;
  *       be asked <em>before</em> the bytes land, at every path, once.</li>
  * </ul>
  * <p>
- * A list of eight call sites is where those three grow apart, and a rule that is missing at one of
- * them is a rule that can be bypassed through that one. So the write paths say one thing -
- * {@link #beforeWrite(Path, Kind)} - and this class decides what it means. Adding a ninth write
- * path now means adding one line here, not re-deriving the policy in a new place.
+ * The write paths are where those three grow apart, and a rule that is missing at one of them is
+ * a rule that can be bypassed through that one. So the write paths say one thing -
+ * {@link #beforeWrite(Path, Kind)} - and this class decides what it means. Adding another write
+ * path means adding one line at the caller, not re-deriving the policy in a new place.
  * </p>
  *
  * <h2>The seam for the write-scope rule</h2>
  * <p>
- * {@link #beforeWrite(Path, Kind)} is called <em>before</em> writing and returns void today; it is
- * the place where a refused write will throw. That is deliberately not speculative: no caller has
- * to handle a refusal that does not exist yet, but every caller is already standing at the one
- * point where the question is asked. The eight current call sites are the complete set to audit
- * when that lands.
+ * {@link #beforeWrite(Path, Kind)} is called <em>before</em> writing and hands the previous
+ * content on (the Maven guard builds its diff from it). Whether the write may happen at all is
+ * decided elsewhere: at the place that knows the configured roots and their access mode
+ * ({@code WorkProject.assertWritable}, see {@code docs/filesystem.md}). This hook is the second
+ * line of defence - a write path that forgot the access check still passes through here, so this
+ * is the one place to look when a write happened that should not have.
+ * </p>
+ * <p>
+ * Deliberately without a list or a count of its call sites: a fork, a new module or a removed one
+ * would make every such number wrong without anything being broken. What matters is the rule, not
+ * the tally.
  * </p>
  *
  * <h2>What the list is, and what it is not</h2>

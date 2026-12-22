@@ -168,6 +168,19 @@ public class McpConfig {
         // Fail fast on a misconfigured add-on configuration (missing description, duplicates, ...).
         WorkProject.validateAddonConfiguration();
 
+        // A property this version no longer reads must not look like a protection: 'pdfedit'
+        // returns the document bytes and the caller stores them, so the write is gated by the
+        // access mode of the target root now (docs/filesystem.md §6). Said once at startup rather
+        // than silently ignored - an operator who still sets it believes it still holds.
+        String removedProperty = "mcp.js.pdfedit.readonly";
+        String removedValue = System.getProperty(removedProperty);
+        if (removedValue != null) {
+            LOG.warn("System property '{}' is no longer used; its value '{}' is ignored. pdfedit"
+                    + " returns the bytes and the caller stores them (fs.writeBytes), where the"
+                    + " access mode of the target root decides (docs/filesystem.md §6).",
+                    removedProperty, removedValue);
+        }
+
         // Maven input guard: fingerprint every pom.xml and .mvn file in the writable project roots
         // before the first tool call could change one. Asynchronous (a large reactor means many
         // directories), and the phase stays RUNNING until it is through - an unfinished baseline
