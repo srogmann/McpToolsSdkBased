@@ -6,7 +6,8 @@ import java.util.function.Function;
 
 /**
  * The effective limits of the {@code rag} module - one place, read by the search,
- * by {@code rag.status()} and by {@code rag.help()}.
+ * by an index run ({@code mcp.rag.embedding.batchSize}), by {@code rag.status()} and by
+ * {@code rag.help()}.
  * <p>
  * Every number is a property ({@code mcp.rag.*}), resolved exactly like the
  * {@code image} module's limits ({@link org.rogmann.mcp2sdk.image.ImageLimits}).
@@ -16,6 +17,8 @@ import java.util.function.Function;
  * </p>
  *
  * @param embedTimeoutMillis HTTP timeout of the query embedding call
+ * @param embedBatchSize     largest number of chunk texts one embedding request of an index
+ *                           run carries ({@code 1} = one request per chunk)
  * @param textTimeoutMillis  HTTP timeout of one text resolution (one hit)
  * @param textBudgetMillis   total time one search may spend resolving texts
  * @param maxHits            largest accepted number of hits per search
@@ -29,12 +32,20 @@ import java.util.function.Function;
  * @param normalizeOnLoad    whether such vectors are normalized in memory instead of only
  *                           reported; {@code false} keeps the source as it is
  */
-public record RagLimits(long embedTimeoutMillis, long textTimeoutMillis, long textBudgetMillis,
-                        int maxHits, int maxCharsPerHit, int maxWarnings, long maxSourceBytes,
-                        int maxQueryChars, boolean checkNormalized, boolean normalizeOnLoad) {
+public record RagLimits(long embedTimeoutMillis, int embedBatchSize, long textTimeoutMillis,
+                        long textBudgetMillis, int maxHits, int maxCharsPerHit, int maxWarnings,
+                        long maxSourceBytes, int maxQueryChars, boolean checkNormalized,
+                        boolean normalizeOnLoad) {
 
     /** HTTP timeout of the query embedding call. */
     public static final String PROP_EMBED_TIMEOUT = "mcp.rag.embedTimeoutMillis";
+    /**
+     * Largest number of chunk texts one embedding request of an index run carries. It is a
+     * property of the <em>endpoint</em>, not of a single call, so it sits next to the
+     * embedding timeout; {@code 1} sends one text per request (the behaviour of a client that
+     * cannot batch).
+     */
+    public static final String PROP_EMBED_BATCH = "mcp.rag.embedding.batchSize";
     /** HTTP timeout of one text resolution. */
     public static final String PROP_TEXT_TIMEOUT = "mcp.rag.textTimeoutMillis";
     /** Total budget of all text resolutions of one search. */
@@ -63,15 +74,15 @@ public record RagLimits(long embedTimeoutMillis, long textTimeoutMillis, long te
             new AtomicReference<>(defaults());
 
     /**
-     * Returns the built-in limits: 20 s embedding timeout, 5 s per text, 20 s text
-     * budget (well below the 60 s script timeout of the JavaScript tool), 50 hits,
-     * 2000 characters per hit, 10 warnings, 512 MiB per source file, 8000 characters
-     * per query, normalization checked but not applied.
+     * Returns the built-in limits: 20 s embedding timeout, 16 chunk texts per embedding
+     * request, 5 s per text, 20 s text budget (well below the 60 s script timeout of the
+     * JavaScript tool), 50 hits, 2000 characters per hit, 10 warnings, 512 MiB per source
+     * file, 8000 characters per query, normalization checked but not applied.
      *
      * @return the default limits
      */
     public static RagLimits defaults() {
-        return new RagLimits(20000, 5000, 20000, 50, 2000, 10, 512L * 1024 * 1024, 8000,
+        return new RagLimits(20000, 16, 5000, 20000, 50, 2000, 10, 512L * 1024 * 1024, 8000,
                 true, false);
     }
 
@@ -87,6 +98,8 @@ public record RagLimits(long embedTimeoutMillis, long textTimeoutMillis, long te
         return new RagLimits(
                 longProperty(get, PROP_EMBED_TIMEOUT, defaults.embedTimeoutMillis(), 100, 600000,
                         "a whole number of milliseconds"),
+                (int) longProperty(get, PROP_EMBED_BATCH, defaults.embedBatchSize(), 1,
+                        RagIndexer.MAX_BATCH_SIZE, "a whole number of texts per request"),
                 longProperty(get, PROP_TEXT_TIMEOUT, defaults.textTimeoutMillis(), 100, 600000,
                         "a whole number of milliseconds"),
                 longProperty(get, PROP_TEXT_BUDGET, defaults.textBudgetMillis(), 0, 600000,

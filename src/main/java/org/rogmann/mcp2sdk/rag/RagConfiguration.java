@@ -33,6 +33,17 @@ public final class RagConfiguration {
     public static final String PROP_ENABLED = "mcp.rag.enabled";
     /** Path of the source registry file (JSON). */
     public static final String PROP_SOURCES = "mcp.rag.sources";
+    /**
+     * Switch that allows the module to change the source registry file
+     * ({@code rag.registryAdd}/{@code rag.registryRemove}, default {@code false}).
+     * <p>
+     * The gate is about writing <em>configuration</em>: an entry names a path that the loader
+     * will read at the next start, so this is not a convenience of the corpus, it is a change
+     * of what this server trusts. A path the caller names must lie inside the roots the server
+     * allows for writing (the project base and the configured add-on directories).
+     * </p>
+     */
+    public static final String PROP_REGISTRY_WRITE = "mcp.rag.registry.write";
     /** URL of the OpenAI-compatible embedding endpoint. */
     public static final String PROP_EMBEDDING_URL = "mcp.rag.embedding.url";
     /** Model name of the embedding endpoint. */
@@ -90,10 +101,17 @@ public final class RagConfiguration {
         RagLimits.setCurrent(limits);
 
         String sources = trimToNull(get.apply(PROP_SOURCES));
+        Path sourcesPath = null;
         if (sources != null) {
-            Path path = resolveInProject(sources);
+            sourcesPath = resolveInProject(sources);
+        }
+        // The registry file and its write gate are published before the sources are loaded:
+        // a failed load then still tells the operator which file was meant.
+        RAGRegistry.get().setRegistryFile(sourcesPath,
+                booleanProperty(get, PROP_REGISTRY_WRITE, false));
+        if (sourcesPath != null) {
             try {
-                RAGRegistry.get().loadSources(path);
+                RAGRegistry.get().loadSources(sourcesPath);
             } catch (IOException e) {
                 throw new IllegalStateException("rag: property " + PROP_SOURCES + " = '" + sources
                         + "' cannot be loaded: " + e.getMessage(), e);

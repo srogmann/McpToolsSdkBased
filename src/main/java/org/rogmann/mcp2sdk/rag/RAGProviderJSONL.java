@@ -40,6 +40,11 @@ import tools.jackson.databind.json.JsonMapper;
  * strictly - a malformed line is an error naming file and line, never a silently
  * skipped chunk.
  * </p>
+ * <p>
+ * The writing counterpart is {@link RAGJsonlWriter}: it creates the header and the chunk
+ * lines with the same field names and the same encoding, so a produced file cannot disagree
+ * with this reader.
+ * </p>
  */
 public class RAGProviderJSONL implements RAGProvider {
 
@@ -47,10 +52,10 @@ public class RAGProviderJSONL implements RAGProvider {
     private static final Logger LOG = LoggerFactory.getLogger(RAGProviderJSONL.class);
 
     /** Value of the header field {@code kind}. */
-    private static final String KIND = "rag-jsonl";
+    private static final String KIND = RAGJsonlWriter.KIND;
 
     /** Supported header version. */
-    private static final int VERSION = 1;
+    private static final int VERSION = RAGJsonlWriter.VERSION;
 
     /** JSON mapper of the provider. */
     private static final JsonMapper MAPPER = JsonMapper.builder().build();

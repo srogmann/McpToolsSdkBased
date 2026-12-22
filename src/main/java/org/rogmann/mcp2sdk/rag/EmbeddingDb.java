@@ -227,6 +227,19 @@ public final class EmbeddingDb {
      * @return the matching providers
      */
     private List<RAGProvider> select(RAGScope scope) {
+        return selectProviders(providers, scope);
+    }
+
+    /**
+     * Selects the providers of a scope - the rule the semantic search and the lexical
+     * search ({@link RagTextSearch}) share, including the message that names what exists.
+     *
+     * @param providers the registered sources
+     * @param scope     the scope
+     * @return the matching providers, in the order they were registered
+     * @throws RagScopeException if no source matches the scope
+     */
+    static List<RAGProvider> selectProviders(List<RAGProvider> providers, RAGScope scope) {
         List<RAGProvider> selected = new ArrayList<>();
         for (RAGProvider provider : providers) {
             if (scope.matches(provider)) {
@@ -235,7 +248,7 @@ public final class EmbeddingDb {
         }
         if (selected.isEmpty()) {
             throw new RagScopeException("rag: no source matches " + scope.describe()
-                    + " - available: " + describeAvailable());
+                    + " - available: " + describeAvailable(providers));
         }
         return selected;
     }
@@ -476,9 +489,10 @@ public final class EmbeddingDb {
     /**
      * Describes the available sources for an error message.
      *
+     * @param providers the registered sources
      * @return a text like {@code "News/DLF-News, Java/Spring Framework Documentation"}
      */
-    private String describeAvailable() {
+    private static String describeAvailable(List<RAGProvider> providers) {
         if (providers.isEmpty()) {
             return "(no source registered)";
         }

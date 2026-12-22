@@ -304,6 +304,28 @@ public final class VectorCodec {
     }
 
     /**
+     * Indicates whether a dimension can be stored in a format.
+     * <p>
+     * Q8_0 stores blocks of 32 values with a float16 scale and needs a dimension that is a
+     * multiple of {@link Q8_0Vector#ALIGNMENT} (256) - 384 values, the dimension of some
+     * sentence-transformer models, do not fit.
+     * </p>
+     *
+     * @param dimension the vector dimension
+     * @param format    the storage format
+     * @return true if a vector of that dimension can be encoded in that format
+     */
+    public static boolean fitsFormat(int dimension, Format format) {
+        if (dimension <= 0) {
+            return false;
+        }
+        if (format == Format.Q8_0) {
+            return dimension % Q8_0Vector.ALIGNMENT == 0;
+        }
+        return true;
+    }
+
+    /**
      * Checks a dimension against a storage format (Q8_0 requires a multiple of 256 values).
      *
      * @param dimension the vector dimension
