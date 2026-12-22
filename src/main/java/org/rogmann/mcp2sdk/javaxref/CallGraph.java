@@ -135,7 +135,7 @@ final class CallGraph {
             result.put("summary", summary(0, 0, 0));
             result.put("counts", Map.of("startMethods", 0, "methodsReached", 0, "sites", 0,
                     "edges", 0));
-            result.put("coverage", DispatchSets.coverage(code, mode.key()));
+            DispatchSets.putCoverage(result, code, mode.key(), notes);
             result.put("warnings", warnings);
             result.put("truncated", false);
             result.put("notes", notes);
@@ -223,7 +223,7 @@ final class CallGraph {
         result.put("edges", edges);
         result.put("summary", summary(certain, possible, sites));
         result.put("counts", counts);
-        result.put("coverage", DispatchSets.coverage(code, mode.key()));
+        DispatchSets.putCoverage(result, code, mode.key(), notes);
         result.put("warnings", warnings);
         result.put("truncated", truncated);
         result.put("notes", notes);
@@ -293,7 +293,7 @@ final class CallGraph {
             result.put("callers", List.of());
             result.put("summary", summary(0, 0));
             result.put("counts", Map.of("declarations", 0, "rounds", 0, "sitesScanned", 0));
-            result.put("coverage", DispatchSets.coverage(code, mode.key()));
+            DispatchSets.putCoverage(result, code, mode.key(), notes);
             result.put("warnings", warnings);
             result.put("truncated", false);
             result.put("notes", notes);
@@ -394,7 +394,7 @@ final class CallGraph {
         result.put("callers", rows);
         result.put("summary", summary(callers.size(), matchedSites));
         result.put("counts", counts);
-        result.put("coverage", DispatchSets.coverage(code, mode.key()));
+        DispatchSets.putCoverage(result, code, mode.key(), notes);
         result.put("warnings", warnings);
         result.put("truncated", truncated);
         result.put("notes", notes);
@@ -584,7 +584,7 @@ final class CallGraph {
         result.put("callers", List.of());
         result.put("summary", summary(0, 0, 0));
         result.put("counts", Map.of());
-        result.put("coverage", DispatchSets.coverage(code, mode.key()));
+        DispatchSets.putCoverage(result, code, mode.key(), notes);
         result.put("warnings", warnings);
         result.put("truncated", false);
         result.put("notes", notes);

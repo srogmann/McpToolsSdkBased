@@ -4,6 +4,7 @@ import org.rogmann.mcp2sdk.js.JsArchive;
 import org.rogmann.mcp2sdk.js.JsFileSystem;
 import org.rogmann.mcp2sdk.js.JsUserRuntimeException;
 import org.rogmann.mcp2sdk.utils.Globs;
+import org.rogmann.mcp2sdk.watch.FileChangeWatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -228,11 +229,13 @@ public class JsJavap {
      * @throws JsUserRuntimeException if an I/O error occurs
      */
     private static void writeClassFile(Path classPath, byte[] data) {
+        JsFileSystem.assertWritable(classPath, "javap.write");   // no directory in a ro root
         try {
             Path parent = classPath.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
+            FileChangeWatch.beforeWrite(classPath);
             Files.write(classPath, data, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                     StandardOpenOption.WRITE);
         } catch (IOException e) {
@@ -249,8 +252,20 @@ public class JsJavap {
     /** Default limit of {@code javap.classes()}'s result list. */
     public static final int DEFAULT_MAX_CLASSES = 2000;
 
-    /** Hard limit of {@code javap.classes()}'s result list. */
-    public static final int MAX_CLASSES_LIMIT = 50000;
+    /** Hard limit of {@code javap.classes()}'s result list - a listing, not an index. */
+    public static final int MAX_CLASS_LISTING = 50000;
+
+    /**
+     * Hard limit of the classes one index or scan takes in ({@code maxClasses} of {@code open},
+     * {@code scan} and {@code references}).
+     * <p>
+     * Measured on this project's own fat jar: 49 447 classes cost 112.5 MiB of index (about
+     * 2.4 KiB per class; see {@code docs/js/javap.md}). 300 000 classes are therefore of the order
+     * of 700 MiB of heap - the hard limit is the point where an index is a deliberate decision
+     * (raise {@code -Dmcp.js.javap.cache.mb}), not where a walk silently stops.
+     * </p>
+     */
+    public static final int MAX_CLASSES_LIMIT = 300000;
 
     /**
      * Lists the compiled classes of an archive, so that a caller can pick what to disassemble
@@ -290,16 +305,29 @@ public class JsJavap {
     private static Map<String, Object> classesOf(List<Map<String, Object>> entries, String source,
             Map<String, Object> options) {
         Opts opts = new Opts(options, "javap", "maxEntries", "contains");
-        int maxEntries = opts.intInRange("maxEntries", DEFAULT_MAX_CLASSES, 1, MAX_CLASSES_LIMIT);
+        int maxEntries = opts.intInRange("maxEntries", DEFAULT_MAX_CLASSES, 1, MAX_CLASS_LISTING);
         String contains = opts.string("contains");
         String needle = contains == null ? null : contains.toLowerCase(Locale.ROOT);
         List<Map<String, Object>> classes = new ArrayList<>();
+        List<String> nested = new ArrayList<>();
+        long nestedCount = 0;
+        long present = 0;
         long total = 0;
         for (Map<String, Object> entry : entries) {
             Object rawName = entry.get("name");
-            if (!(rawName instanceof String name) || !name.endsWith(CLASS_SUFFIX)) {
+            if (!(rawName instanceof String name)) {
                 continue;
             }
+            if (!name.endsWith(CLASS_SUFFIX)) {
+                if (isArchiveName(name)) {
+                    nestedCount++;
+                    if (nested.size() < MAX_LISTED_NAMES) {
+                        nested.add(name);
+                    }
+                }
+                continue;
+            }
+            present++;
             String className = toClassName(name);
             if (needle != null && !name.toLowerCase(Locale.ROOT).contains(needle)
                     && !className.toLowerCase(Locale.ROOT).contains(needle)) {
@@ -315,6 +343,26 @@ public class JsJavap {
             }
         }
         classes.sort(Comparator.comparing((Map<String, Object> row) -> String.valueOf(row.get("entry"))));
+        List<String> notes = new ArrayList<>();
+        if (total == 0) {
+            StringBuilder note = new StringBuilder();
+            if (present == 0) {
+                note.append("no .class entry on this level of ").append(source);
+                if (nestedCount > 0) {
+                    note.append(" - ").append(nestedCount)
+                            .append(" nested archive(s) present (")
+                            .append(String.join(", ", nested))
+                            .append("): their classes are not listed here - address one directly ('")
+                            .append(source).append(JsArchive.ARCHIVE_SEPARATOR).append(nested.get(0))
+                            .append("') or use javap.scan({nested: true})");
+                }
+            } else {
+                note.append("none of the ").append(present).append(" .class entries on this level"
+                        + " matches contains='").append(contains).append("'; 'contains' is"
+                        + " case-insensitive");
+            }
+            notes.add(note.toString());
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("source", source);
         result.put("entries", entries.size());
@@ -322,6 +370,7 @@ public class JsJavap {
         result.put("returned", classes.size());
         result.put("truncated", total > classes.size());
         result.put("classes", classes);
+        result.put("notes", notes);
         return result;
     }
 
@@ -335,6 +384,17 @@ public class JsJavap {
             return entryName;
         }
         return entryName.substring(0, entryName.length() - CLASS_SUFFIX.length()).replace('/', '.');
+    }
+
+    /**
+     * @param name an entry name
+     * @return true if the name looks like an embedded archive ({@code .jar}/{@code .war}/
+     *         {@code .ear}/{@code .zip})
+     */
+    private static boolean isArchiveName(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".jar") || lower.endsWith(".war") || lower.endsWith(".ear")
+                || lower.endsWith(".zip");
     }
 
     // ========================================================================
@@ -356,6 +416,7 @@ public class JsJavap {
             boolean temporaryClass, String sourceName) {
         boolean success = false;
         try {
+            JsFileSystem.assertWritable(outputPath, "javap.output");   // the tool writes this file
             Path parent = outputPath.getParent();
             if (parent != null) {
                 try {
@@ -366,6 +427,7 @@ public class JsJavap {
                             + JsFileSystem.toRelative(outputPath) + "'.", e);
                 }
             }
+            FileChangeWatch.beforeWrite(outputPath);
             List<String> flags = resolveFlags(command);
             String normalizedCommand = normalizeCommand(command);
             Path toolPath = findJavap();
@@ -1015,8 +1077,16 @@ public class JsJavap {
     /** Hard limit of entries in one aggregate list. */
     public static final int MAX_AGGREGATE_LIMIT = 5000;
 
-    /** Default budget of class bytes one scan parses (512 MiB). */
-    public static final long DEFAULT_MAX_SCAN_CLASS_BYTES = 512L * 1024 * 1024;
+    /**
+     * Default budget of class bytes one scan or index reads (2 GiB).
+     * <p>
+     * This is a budget of bytes <em>read</em>, not of bytes kept: the walk streams one class at a
+     * time, so the budget bounds the time, not the heap. It is sized so that the class count is
+     * the binding limit: the class files of this project's fat jar average 4.2 KiB, so 200 000
+     * classes (the default of {@code maxClasses} for an index) are ~840 MiB read.
+     * </p>
+     */
+    public static final long DEFAULT_MAX_SCAN_CLASS_BYTES = 2048L * 1024 * 1024;
 
     /** Default number of nested archive levels a scan descends into (ear &rarr; war &rarr; jar). */
     public static final int DEFAULT_NESTED_DEPTH = 2;
@@ -1109,12 +1179,35 @@ public class JsJavap {
         int nestedDepth = nested
                 ? opts.intInRange("nestedDepth", DEFAULT_NESTED_DEPTH, 1, MAX_NESTED_DEPTH) : 0;
         String contains = opts.string("contains");
-        return new ClassWalker.Options(nestedDepth, opts.string("include"), opts.string("exclude"),
+        return new ClassWalker.Options(nestedDepth, globList(opts, "include"),
+                globList(opts, "exclude"),
                 contains == null ? null : contains.toLowerCase(Locale.ROOT),
                 opts.intInRange("maxClasses", DEFAULT_SCAN_CLASSES, 1, MAX_CLASSES_LIMIT),
                 opts.longInRange("maxClassBytes", DEFAULT_MAX_SCAN_CLASS_BYTES, 1,
                         Long.MAX_VALUE),
                 false);
+    }
+
+    /**
+     * Reads a scope option ({@code include}, {@code exclude}, {@code name}): one glob or an array
+     * of globs, each checked against a syntax this matcher implements.
+     *
+     * <p>
+     * An array is one scope ("any of them"). A pattern that uses the meta-characters of another
+     * glob dialect ({@code {a,b}}, {@code a,b}, {@code [abc]}) is refused instead of matching
+     * nothing - an empty answer must not be read as "the artifact has none of it".
+     * </p>
+     * @param opts the caller's options
+     * @param name the option name
+     * @return the patterns, empty when the option is absent
+     * @throws IllegalArgumentException if a pattern uses unsupported syntax
+     */
+    static List<String> globList(Opts opts, String name) {
+        List<String> globs = opts.strings(name);
+        for (String glob : globs) {
+            Globs.requireSupported(name, glob);
+        }
+        return globs;
     }
 
     /**
@@ -1535,8 +1628,12 @@ public class JsJavap {
     /** Handed to the aggregate builders to keep a list whole (they cap it themselves otherwise). */
     private static final int NO_CAP = Integer.MAX_VALUE;
 
-    /** Default of {@code open}'s {@code maxClasses}: an index claims to be the whole artifact. */
-    public static final int DEFAULT_OPEN_CLASSES = MAX_CLASSES_LIMIT;
+    /**
+     * Default of {@code open}'s {@code maxClasses}: an index claims to be the whole artifact, and
+     * a large enterprise EAR of 83 500 classes is no exception - the default has to cover it, or
+     * every answer needs an option to be complete.
+     */
+    public static final int DEFAULT_OPEN_CLASSES = 200000;
 
     /** The aggregates {@code javap.aggregates} knows. */
     private static final List<String> AGGREGATE_KINDS = List.of("packages", "duplicates",
@@ -1579,8 +1676,8 @@ public class JsJavap {
         boolean strings = opts.bool("strings", true);
         boolean strict = opts.bool("strict", false);
         ClassIndex.Refs refs = refsOption(opts);
-        String include = opts.string("include");
-        String exclude = opts.string("exclude");
+        List<String> include = globList(opts, "include");
+        List<String> exclude = globList(opts, "exclude");
 
         List<JavapCache.SourceState> states = new ArrayList<>();
         List<String> labels = new ArrayList<>();
@@ -1620,9 +1717,12 @@ public class JsJavap {
         String contains = opts.string("contains");
         String needle = contains == null ? null : contains.toLowerCase(Locale.ROOT);
         String nameGlob = opts.string("name");
+        if (nameGlob != null) {
+            Globs.requireSupported("name", nameGlob);
+        }
         String packagePrefix = opts.string("package");
-        String include = opts.string("include");
-        String exclude = opts.string("exclude");
+        List<String> include = globList(opts, "include");
+        List<String> exclude = globList(opts, "exclude");
         int maxRows = opts.intInRange("maxRows", DEFAULT_MAX_AGGREGATE, 1, MAX_AGGREGATE_LIMIT);
         Comparator<ClassIndex.Row> order = comparatorFor(sortOption(opts), index);
 
@@ -1640,13 +1740,123 @@ public class JsJavap {
             }
             rows.add(rowMap(index, row));
         }
+        List<String> notes = new ArrayList<>();
+        if (matching.isEmpty() && (needle != null || nameGlob != null || packagePrefix != null
+                || !include.isEmpty() || !exclude.isEmpty())) {
+            notes.add(noMatchNote(index, entry.handle(), contains, nameGlob, packagePrefix, include,
+                    exclude));
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("handle", entry.handle());
         result.put("returned", rows.size());
         result.put("total", matching.size());
         result.put("truncated", rows.size() < matching.size());
         result.put("rows", rows);
+        markLowerBound(result, build, notes);
+        result.put("notes", notes);
         return result;
+    }
+
+    /**
+     * The note of an answer that matched nothing: what was asked, what comes closest and - when
+     * the index itself is a lower bound - that the class may simply lie outside it.
+     *
+     * @param index   the class index the answer was read from
+     * @param handle  the handle, for the message
+     * @param contains the {@code contains} filter, may be {@code null}
+     * @param nameGlob the {@code name} glob, may be {@code null}
+     * @param packagePrefix the {@code package} prefix, may be {@code null}
+     * @param include the {@code include} globs, may be empty
+     * @param exclude the {@code exclude} globs, may be empty
+     * @return the note (a sentence, no newline)
+     */
+    private static String noMatchNote(ClassIndex index, String handle, String contains,
+            String nameGlob, String packagePrefix, List<String> include, List<String> exclude) {
+        List<String> filters = new ArrayList<>();
+        if (contains != null) {
+            filters.add("contains='" + contains + "'");
+        }
+        if (nameGlob != null) {
+            filters.add("name='" + nameGlob + "'");
+        }
+        if (packagePrefix != null) {
+            filters.add("package='" + packagePrefix + "'");
+        }
+        if (!include.isEmpty()) {
+            filters.add("include=" + include);
+        }
+        if (!exclude.isEmpty()) {
+            filters.add("exclude=" + exclude);
+        }
+        StringBuilder note = new StringBuilder("no class matches " + String.join(", ", filters)
+                + " in " + handle + " (" + index.size() + " classes)");
+        String wanted = contains != null ? contains : nameGlob != null ? nameGlob : packagePrefix;
+        List<String> near = index.nearestNames(wanted, MAX_LISTED_NAMES);
+        if (!near.isEmpty()) {
+            note.append(" - near: ").append(String.join(", ", near));
+        }
+        note.append("; 'contains' is case-insensitive, 'name'/'package' and the globs are not, and"
+                + " a glob is matched against the entry name inside the archive"
+                + " ('com/example/Foo.class')");
+        return note.toString();
+    }
+
+    /**
+     * The note of a capped index: how far it reaches and what raises the limit.
+     *
+     * @param build the index
+     * @param held  how many classes the index holds
+     * @return the note, or {@code null} when the index is complete
+     */
+    static String limitNoteText(ClassIndexBuild build, int held) {
+        if (!build.truncated()) {
+            return null;
+        }
+        if (build.totalKnown()) {
+            return "a limit was reached: the index holds " + held + " of " + build.classEntries()
+                    + " classes present - every answer read from it is a lower bound"
+                    + " (lowerBound: true); raise maxClasses (default " + DEFAULT_OPEN_CLASSES
+                    + ", max " + MAX_CLASSES_LIMIT + ") or maxClassBytes, or narrow the scope"
+                    + " with include/exclude (an array of globs is one scope);"
+                    + " javap.scan({contains: ...}) probes a source without an index";
+        }
+        return "a limit stopped the walk: the index holds " + held
+                + " classes, more are present - open with {countAll: true} to count them";
+    }
+
+    /**
+     * Marks an answer that was computed from a capped index.
+     *
+     * <p>
+     * {@code javap.open} says once that its index is a lower bound - an answer of a later call has
+     * to say it too: a {@code total: 0} from a capped index is no proof that the class is absent,
+     * and that is exactly how a capped index gets read wrong.
+     * </p>
+     *
+     * @param result the answer (gets {@code lowerBound})
+     * @param build  the index it was answered from
+     * @param notes  the note list of the answer
+     */
+    static void markLowerBound(Map<String, Object> result, ClassIndexBuild build,
+            List<String> notes) {
+        result.put("lowerBound", build.truncated());
+        if (build.truncated()) {
+            notes.add("the index is a lower bound: " + truncationText(build));
+        }
+    }
+
+    /**
+     * @param build a capped index
+     * @return how far the index reaches, as a phrase
+     */
+    static String truncationText(ClassIndexBuild build) {
+        if (build.totalKnown()) {
+            return "it holds " + build.index().size() + " of " + build.classEntries()
+                    + " classes present (maxClasses/maxClassBytes was reached) - a class outside it"
+                    + " looks absent";
+        }
+        return "it holds " + build.index().size() + " classes and a limit stopped the walk"
+                + " (countAll: false) - a class outside it looks absent";
     }
 
     /**
@@ -1703,10 +1913,16 @@ public class JsJavap {
             notes.add("aggregate lists are capped at maxRows=" + maxRows
                     + " - a shortened list is a lower bound");
         }
+        if (needle != null && aggregates.values().stream()
+                .allMatch(rows -> ((List<?>) rows).isEmpty())) {
+            notes.add(noMatchNote(index, entry.handle(), contains, null, null, List.of(),
+                    List.of()));
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("handle", entry.handle());
         result.put("aggregates", aggregates);
         result.put("truncated", capped);
+        markLowerBound(result, build, notes);
         result.put("notes", notes);
         return result;
     }
@@ -1736,8 +1952,11 @@ public class JsJavap {
         String internal = internalNameOf(className);
         int[] ids = index.classIdsOf(internal);
         if (ids.length == 0) {
+            ClassIndexBuild build = buildOf(entry);
+            String lowerBound = build.truncated()
+                    ? " The index is a lower bound: " + truncationText(build) + "." : "";
             throw new JsUserRuntimeException("Class '" + className + "' is not in "
-                    + entry.handle() + ". " + nearestClasses(index, internal));
+                    + entry.handle() + ". " + nearestClasses(index, internal) + lowerBound);
         }
         ClassIndex.Row row = index.row(ids[0]);
         String source = index.sourceOf(row.sourceId());
@@ -1834,6 +2053,9 @@ public class JsJavap {
         result.put("subclasses", subclasses);
         result.put("missing", missing);
         result.put("truncated", truncated);
+        List<String> notes = new ArrayList<>();
+        markLowerBound(result, buildOf(entry), notes);
+        result.put("notes", notes);
         return result;
     }
 
@@ -1968,6 +2190,9 @@ public class JsJavap {
         result.put("classes", classes);
         result.put("summary", summary);
         result.put("truncated", classes.size() < byClass.size());
+        List<String> notes = new ArrayList<>();
+        markLowerBound(result, buildOf(entry), notes);
+        result.put("notes", notes);
         return result;
     }
 
@@ -2265,11 +2490,12 @@ public class JsJavap {
     /**
      * @return the canonical text of the options that shape an index (part of the cache key)
      */
-    private static String shapeOf(int nestedDepth, String include, String exclude, int maxClasses,
-            long maxClassBytes, boolean countAll, boolean strings, ClassIndex.Refs refs) {
+    static String shapeOf(int nestedDepth, List<String> include, List<String> exclude,
+            int maxClasses, long maxClassBytes, boolean countAll, boolean strings,
+            ClassIndex.Refs refs) {
         return "nested=" + nestedDepth
-                + ";include=" + (include == null ? "-" : include)
-                + ";exclude=" + (exclude == null ? "-" : exclude)
+                + ";include=" + (include.isEmpty() ? "-" : String.join(",", include))
+                + ";exclude=" + (exclude.isEmpty() ? "-" : String.join(",", exclude))
                 + ";maxClasses=" + maxClasses
                 + ";maxClassBytes=" + maxClassBytes
                 + ";countAll=" + countAll
@@ -2315,16 +2541,13 @@ public class JsJavap {
         ClassIndexBuild build = buildOf(entry);
         ClassIndex index = build.index();
         List<String> notes = new ArrayList<>(build.notes());
-        if (build.truncated()) {
-            if (build.totalKnown()) {
-                notes.add("a limit was reached: the index holds " + index.size() + " of "
-                        + build.classEntries() + " classes present - later answers are a lower"
-                        + " bound; raise maxClasses (max " + MAX_CLASSES_LIMIT + ") or use javap.scan"
-                        + " for a probe");
-            } else {
-                notes.add("a limit stopped the walk: the index holds " + index.size()
-                        + " classes, more are present - open with {countAll: true} to count them");
-            }
+        String limitNote = limitNoteText(build, index.size());
+        if (limitNote != null) {
+            notes.add(limitNote);
+        }
+        String oversize = JavapCache.oversizeNote(entry);
+        if (oversize != null) {
+            notes.add(oversize);
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("handle", entry.handle());
@@ -2362,6 +2585,7 @@ public class JsJavap {
                 acquired.outcome() == JavapCache.Outcome.REUSED ? 0L : build.walkMillis());
         result.put("buildMillis", entry.state().buildMillis());
         result.put("truncated", build.truncated());
+        result.put("lowerBound", build.truncated());
         result.put("notes", notes);
         return result;
     }
@@ -2467,17 +2691,17 @@ public class JsJavap {
      * @param needle         lower-case substring of the entry or class name, may be {@code null}
      * @param nameGlob       glob on the class name (internal or dotted form), may be {@code null}
      * @param packagePrefix  package prefix (internal or dotted form), may be {@code null}
-     * @param include        entry-name glob a row has to match, may be {@code null}
-     * @param exclude        entry-name glob a row must not match, may be {@code null}
+     * @param include        entry-name globs a row has to match (one of them), may be empty
+     * @param exclude        entry-name globs a row must not match (none of them), may be empty
      * @return true when the row passes the filters
      */
     private static boolean matchesRow(ClassIndex.Row row, String needle,
-            String nameGlob, String packagePrefix, String include, String exclude) {
+            String nameGlob, String packagePrefix, List<String> include, List<String> exclude) {
         String entry = entryName(row);
-        if (include != null && !Globs.matches(include, entry)) {
+        if (!Globs.matchesAny(include, entry)) {
             return false;
         }
-        if (exclude != null && Globs.matches(exclude, entry)) {
+        if (!exclude.isEmpty() && Globs.matchesAny(exclude, entry)) {
             return false;
         }
         if (needle != null) {
@@ -2611,8 +2835,11 @@ public class JsJavap {
                                    contains  - case-insensitive substring of the entry name or
                                                the class name, e.g. 'Controller'
                 Returns {source, entries, total, returned, truncated, classes:
-                [{entry, className, size}]} - the .class entries of that archive, sorted by entry
-                name, ready to feed back into javap.disassemble(source + '#' + c.entry).
+                [{entry, className, size}], notes} - the .class entries of that archive, sorted by
+                entry name, ready to feed back into javap.disassemble(source + '#' + c.entry).
+                One archive LEVEL is listed: an ear whose classes sit in the war reports total: 0
+                and a note names the nested archives on that level - address one as
+                'app.ear#admin.war' or use javap.scan({nested: true}).
 
                 ---- Constant pool, scans and reverse lookups (no JDK needed) ----
                 The reader below parses the class file itself: no javap process, no intermediate
@@ -2644,8 +2871,15 @@ public class JsJavap {
                 javap.scan(sources[, options])
                     sources      - one source or an array of them: archive paths, display paths
                                    ('app.ear#admin.war'), class-file paths, byte arrays.
-                    options      - include / exclude (entry-name globs: '*' not across '/', '**'
-                                   anything, '?'), contains (case-insensitive substring),
+                    options      - include / exclude: entry-name globs, a string or an array
+                                   (an array is ONE scope: it matches when any pattern does).
+                                   '*' does not cross '/', '**' does, '?' is one character;
+                                   matched against the entry name INSIDE the innermost archive
+                                   ('com/example/Foo.class', no archive prefix). '{a,b}', 'a,b'
+                                   and '[abc]' are refused - they are no syntax here, and taken
+                                   literally they would silently match nothing in a walk whose
+                                   notes then say that every entry was rejected.
+                                   contains (case-insensitive substring),
                                    rows (default false: per-class rows), strings (default false:
                                    the string histogram), refs (default true: the referencedClasses
                                    aggregate; false only leaves it out of the result - the walk
@@ -2653,9 +2887,9 @@ public class JsJavap {
                                    but not scanned classes), nested (default false: also scan
                                    embedded jars/wars/ears/zips - streamed, nothing is extracted
                                    or materialized), nestedDepth (default 2, max 3),
-                                   maxClasses (default 5000, max 50000),
-                                   maxClassBytes (default 512 MiB), maxAggregate (default 200,
-                                   max 5000).
+                                   maxClasses (default 5000, max 300000), maxClassBytes
+                                   (default 2 GiB - bytes READ, not kept), maxAggregate
+                                   (default 200, max 5000).
                     Returns {sources, archives: [{source, classes, classBytes}], classesSeen,
                     classBytes, parsed, failed: [{source, entry, reason}], rows (on request),
                     aggregates: {packages, referencedClasses, duplicates, missing, strings},
@@ -2688,9 +2922,13 @@ public class JsJavap {
                     sources      - as in javap.scan: paths, display paths, class/archive bytes,
                                    or an array of those.
                     options      - nested (default false), nestedDepth (default 2, max 3),
-                                   include / exclude (entry-name globs: the scope of the index),
-                                   maxClasses (default 50000, max 50000),
-                                   maxClassBytes (default 512 MiB),
+                                   include / exclude (entry-name globs, a string or an array -
+                                   the scope of the index, same syntax as in javap.scan),
+                                   maxClasses (default 200000, max 300000 - a large EAR of 83 500
+                                   classes is covered without an option; a class index costs
+                                   ~0.9 KiB per class, a code index ~2.4 KiB - raise
+                                   -Dmcp.js.javap.cache.mb for one above 256 MiB),
+                                   maxClassBytes (default 2 GiB, bytes READ not kept),
                                    countAll (default true: after a limit the walk continues and
                                    COUNTS the remaining classes, so the result can say how many
                                    are present; false stops at the limit),
@@ -2702,14 +2940,20 @@ public class JsJavap {
                     rereadable}], classes, classesPresent, totalKnown, classBytes, parsed,
                     failed, archives, hasStrings, hasRefs, refIndex: {targets, pairs[,
                     memberTargets, memberPairs]}, memoryBytes, cached, exceedsBudget, reused,
-                    reparsed, walkMillis, buildMillis, truncated, notes}.
+                    reparsed, walkMillis, buildMillis, truncated, lowerBound, notes}.
                     The same sources with the same options give the SAME handle and cost no
                     walk ('reused: true'); a changed file is re-read and the handle stays valid
                     ('reparsed: true'). A source is re-checked on every access (size and
                     modification time; 'strict' adds a content hash).
                     'classes' is what the index holds, 'classesPresent' how many class entries
                     are there (equal unless a limit was hit - then the note names both numbers,
-                    and the answers of later calls are a lower bound).
+                    and every later answer carries lowerBound: true plus a note saying so: a
+                    total: 0 or a found: false from a capped index is no proof of absence).
+                    'truncated' and 'lowerBound' answer two questions: truncated means a LIST of
+                    that answer is capped (maxRows, maxAggregate), lowerBound means the INDEX is;
+                    open has no list to cap and carries both for the same fact.
+                    An index above the cache budget is kept alone (or, with
+                    -Dmcp.js.javap.cache.allowOversize=false, not at all) and says so in notes.
 
                 javap.rows(handle[, options])           -> the per-class rows, no walk
                     options      - contains (case-insensitive substring of the entry or class
@@ -2720,7 +2964,10 @@ public class JsJavap {
                                    descending), maxRows (default 200, max 5000).
                     Returns {handle, returned, total, truncated, rows: [{source, entry,
                     internalName, className, classVersion, access, superClass, interfaces,
-                    counts: {classRefs, memberRefs, strings}}]}.
+                    counts: {classRefs, memberRefs, strings}}], lowerBound, notes}.
+                    An empty answer says why: notes names the filters, the nearest class names
+                    the index has, and that 'contains' is case-insensitive while 'name'/'package'
+                    and the globs are not.
                     Sorting happens here on purpose: result arrays are read-only in JavaScript.
 
                 javap.aggregates(handle[, options])     -> the set questions, no walk
@@ -2729,8 +2976,8 @@ public class JsJavap {
                                    'strings' needs an index opened with strings: true),
                                    contains (case-insensitive filter on the produced name or
                                    value, applied BEFORE the cap), maxRows (default 200, max 5000).
-                    Returns {handle, aggregates: {...}, truncated, notes} - the same shapes as
-                    javap.scan.
+                    Returns {handle, aggregates: {...}, truncated, lowerBound, notes} - the same
+                    shapes as javap.scan; an empty answer names the filter it found nothing for.
 
                 javap.hierarchy(handle, {className[, up, down, maxRows]})
                     className    - the class, internal ('com/example/Foo') or dotted form.
@@ -2745,7 +2992,9 @@ public class JsJavap {
                                    what javaxref.targetsOf / javaxref.entryPoints({interface})
                                    compute over the code index.
                     Returns {handle, className, chain: [{className, found, source, entry,
-                    access, interfaces}], subclasses, missing, truncated}.
+                    access, interfaces}], subclasses, missing, truncated, lowerBound, notes}.
+                    found: false on a capped index is no proof: the note says the index is a
+                    lower bound (javap.pool(...) on a capped index names it in the error too).
 
                 javap.pool(handle, className[, options])
                     One class of the index, re-read from its source through the central
@@ -2761,7 +3010,8 @@ public class JsJavap {
                     an index opened with refs: 'all'.
                     Same result shape as javap.references(source, ...) - but totalRefs counts
                     (class, target) pairs here, while the source form counts constant-pool
-                    entries. 'maxRows' caps the class list in both forms.
+                    entries. 'maxRows' caps the class list in both forms; an answer from an index
+                    carries lowerBound and a note when the index itself is a lower bound.
 
                 javap.cacheStatus()                     -> {budgetBytes, budgetEntries,
                                                            allowOversize, bytes, entries,

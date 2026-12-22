@@ -287,7 +287,7 @@ final class Paths {
         counts.put("cycles", search.cycleCount());
         result.put("cycles", cycles);
         result.put("counts", counts);
-        result.put("coverage", DispatchSets.coverage(code, mode.key()));
+        DispatchSets.putCoverage(result, code, mode.key(), notes);
         if (!query.missing().isEmpty()) {
             warnings.add(missingWarning(query.missing()));
         }
@@ -418,7 +418,7 @@ final class Paths {
         result.put("summary", summary);
         result.put("cycles", List.of());
         result.put("counts", Map.of());
-        result.put("coverage", DispatchSets.coverage(code, mode.key()));
+        DispatchSets.putCoverage(result, code, mode.key(), notes);
         result.put("warnings", warnings);
         result.put("truncated", false);
         result.put("notes", notes);

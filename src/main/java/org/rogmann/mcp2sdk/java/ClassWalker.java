@@ -64,8 +64,10 @@ final class ClassWalker {
      * Settings of a walk (already validated).
      *
      * @param nestedDepth   archive levels to descend into ({@code 0} = no nesting)
-     * @param include       entry-name glob a class entry has to match, may be {@code null}
-     * @param exclude       entry-name glob a class entry must not match, may be {@code null}
+     * @param include       entry-name globs a class entry has to match (one of them), empty = no
+     *                      filter
+     * @param exclude       entry-name globs a class entry must not match (none of them), empty =
+     *                      no filter
      * @param needle        lower-case substring of the entry or class name, may be {@code null}
      * @param maxClasses    maximum number of classes to hand to the sink
      * @param maxClassBytes maximum number of class bytes to read
@@ -73,18 +75,23 @@ final class ClassWalker {
      *                      after a budget is used up, so the walk can name how many classes are
      *                      present; false to stop at the budget (what a scan wants)
      */
-    record Options(int nestedDepth, String include, String exclude, String needle,
+    record Options(int nestedDepth, List<String> include, List<String> exclude, String needle,
             int maxClasses, long maxClassBytes, boolean countAll) {
+
+        Options {
+            include = include == null ? List.of() : List.copyOf(include);
+            exclude = exclude == null ? List.of() : List.copyOf(exclude);
+        }
 
         /**
          * @param entryName an entry name inside an archive
          * @return true if this entry should be parsed
          */
         boolean accepts(String entryName) {
-            if (include != null && !Globs.matches(include, entryName)) {
+            if (!Globs.matchesAny(include, entryName)) {
                 return false;
             }
-            if (exclude != null && Globs.matches(exclude, entryName)) {
+            if (!exclude.isEmpty() && Globs.matchesAny(exclude, entryName)) {
                 return false;
             }
             if (needle == null) {
@@ -129,6 +136,9 @@ final class ClassWalker {
     private boolean stopped;
     private boolean counting;
     private String limitReason;
+
+    /** Class entries an {@code include}/{@code exclude} pattern rejected (an empty result has to say so). */
+    private long filteredEntries;
 
     ClassWalker(Options options) {
         this.options = options;
@@ -246,6 +256,7 @@ final class ClassWalker {
                 }
                 if (name.endsWith(JsJavap.CLASS_SUFFIX)) {
                     if (!options.accepts(name)) {
+                        filteredEntries++;
                         continue;
                     }
                     if (counting) {
@@ -413,6 +424,15 @@ final class ClassWalker {
         }
         if (stopped && limitReason != null) {
             all.add("stopped at " + limitReason + " - the result is a lower bound");
+        }
+        if (classEntries == 0 && filteredEntries > 0) {
+            all.add("all " + filteredEntries + " class entries were rejected by the filter"
+                    + (options.include().isEmpty() ? "" : " include=" + options.include())
+                    + (options.exclude().isEmpty() ? "" : " exclude=" + options.exclude())
+                    + ": a pattern is matched against the entry name INSIDE the innermost archive"
+                    + " ('com/example/Foo.class', no archive prefix), does not cross '/', '**'"
+                    + " does, '?' is one character - and {nested: true} is what reaches the classes"
+                    + " of an embedded jar/war/ear");
         }
         return all;
     }

@@ -61,6 +61,9 @@ public final class JavaXref {
     /** Certainty of a site whose target depends on the runtime type or the bootstrap. */
     public static final String POSSIBLE = "possible";
 
+    /** How many near-miss class names an empty answer names. */
+    private static final int NEAR_NAMES = 5;
+
     private JavaXref() {
         // static module API
     }
@@ -258,12 +261,37 @@ public final class JavaXref {
                 rows.add(methodRow(code, methodId, owner, className, signature));
             }
         }
+        List<String> notes = new ArrayList<>();
+        if (matching == 0 && (contains != null || packagePrefix != null)) {
+            StringBuilder note = new StringBuilder("no method of " + handle + " matches");
+            if (contains != null) {
+                note.append(" contains='").append(contains).append("'");
+            }
+            if (packagePrefix != null) {
+                note.append(" package='").append(packagePrefix).append("'");
+            }
+            List<String> near = build.index().nearestNames(
+                    contains != null ? contains : packagePrefix, NEAR_NAMES);
+            if (!near.isEmpty()) {
+                note.append(" - near: ").append(String.join(", ", near));
+            }
+            note.append("; 'contains' is case-insensitive, 'package' is a prefix and is not")
+                    .append(" - and a class outside the index is not in the list");
+            notes.add(note.toString());
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("handle", handle);
         result.put("returned", rows.size());
         result.put("total", matching);
         result.put("truncated", rows.size() < matching);
         result.put("methods", rows);
+        result.put("lowerBound", build.truncated());
+        if (build.truncated()) {
+            notes.add("the index is a lower bound: the walk stopped at a class budget, so this"
+                    + " table covers " + code.classCount() + " classes of the artifact -"
+                    + " reopen with a higher maxClasses / maxClassBytes (javaxref.open)");
+        }
+        result.put("notes", notes);
         return result;
     }
 
@@ -538,14 +566,26 @@ public final class JavaXref {
                     too, and a changed file is re-read under the same handle (reparsed: true).
                     sources      - a path, a display path, class or archive bytes, or an array. A DIRECTORY is
                    no source: pass its class files (walk it with fs.readdir) or a jar made of them.
-                    options      - nested, nestedDepth (max 3), include, exclude, maxClasses,
-                                   maxClassBytes, countAll, strings, refs, strict - as in
-                                   javap.open. 'dispatch' is NOT an index option (see targetsOf).
+                    options      - nested, nestedDepth (max 3), include/exclude (entry-name
+                                   globs, a string or an array - an array is ONE scope, e.g.
+                                   {include: ['com/acme/**', 'com/other/**']}; '{a,b}', 'a,b' and
+                                   '[abc]' are refused, and a pattern is matched against the
+                                   entry name inside the innermost archive), maxClasses
+                                   (default 200000, max 300000), maxClassBytes (default 2 GiB),
+                                   countAll, strings, refs, strict - as in javap.open.
+                                   'dispatch' is NOT an index option (see targetsOf).
                     Returns the identity of the sources, classes, methods, methodsWithCode,
                     methodsWithoutCode, instructions, sites, indySites, indyResolved,
                     indyUnresolved, instantiatedClasses, instantiatedTypes, annotations,
                     annotatedClasses, annotatedMethods, archives, failed,
-                    memoryBytes, cached, reused, walkMillis, buildMillis, truncated, notes.
+                    memoryBytes, cached, reused, walkMillis, buildMillis, truncated, lowerBound,
+                    notes.
+                    A capped index is a lower bound, and every answer read from it says so
+                    (coverage.lowerBound: true plus a note) - a found: false from a capped index is
+                    no proof that nothing reaches the target. 'truncated' and 'lowerBound' answer
+                    two questions: truncated means a LIST of that answer is capped (maxRows,
+                    maxPaths, maxMethods), lowerBound means the INDEX is; open and info have no
+                    list to cap and carry both for the same fact.
                     For a Spring artifact: {nested: true, nestedDepth: 2} - the implementations
                     usually live in BOOT-INF/lib or WEB-INF/lib, not in the classes folder.
 
@@ -553,15 +593,18 @@ public final class JavaXref {
                     The counters and the coverage of an index, no walk: classes, methods,
                     instructions, sites, indy counters, instantiatedClasses, annotations,
                     annotatedClasses, annotatedMethods, memoryBytes, cached, buildMillis, failed,
-                    truncated, notes.
+                    truncated, lowerBound, notes.
 
                 javaxref.methods(handle[, options])
                     The method table of the WHOLE index (a source argument selects the single-class
-                    form above): options contains (a substring of the class name or of
-                    'name+descriptor'), package (a prefix of the dotted class name), maxRows
-                    (default 200, max 5000). Returns {handle, returned, total, truncated,
-                    methods: [{owner, className, name, descriptor, access, static, abstract,
-                               native, annotations, hasCode, codeLength, sites}]}.
+                    form above): options contains (a CASE-INSENSITIVE substring of the class name
+                    or of 'name+descriptor'), package (a case-sensitive prefix of the dotted class
+                    name), maxRows (default 200, max 5000). Returns {handle, returned, total,
+                    truncated, methods: [{owner, className, name, descriptor, access, static,
+                    abstract, native, annotations, hasCode, codeLength, sites}], lowerBound,
+                    notes}. An empty answer names its filters and the nearest class names the
+                    index has - 'contains' is one substring, not a class filter: it also matches
+                    an interface, an inner class or a lambda of the same name.
 
                 javaxref.targetsOf(handle, {to[, dispatch][, maxRows]})
                     WHICH DECLARATIONS CAN A CALL REACH - the dispatch question. 'to' is
@@ -596,7 +639,10 @@ public final class JavaXref {
                     not widened at all (the instruction decides, certainty 'certain').
                     The honesty block says what the sets are a lower bound of: a super type outside
                     the index ends the resolution (warnings names it), reflection and container
-                    wiring are invisible by construction, and a capped list says so.
+                    wiring are invisible by construction, and a capped list says so. A capped
+                    INDEX (maxClasses/maxClassBytes at open) is a lower bound as well: every
+                    answer read from it carries coverage.lowerBound: true and a note saying how
+                    far the index reaches.
 
                 javaxref.reach(handle, {from, to[, dispatch][, maxDepth][, maxMethods][, onlyCertain]})
                     IS THERE A CALL CHAIN from one of the start methods to that method? 'from' is a

@@ -303,6 +303,12 @@ final class EntryPoints {
         result.put("candidates", candidates);
         result.put("from", from);
         result.put("counts", counts);
+        if (code.classesCapped()) {
+            notes.add("the index is a lower bound: the walk stopped at a class budget, so"
+                    + " this proposal covers " + code.classCount() + " classes of the"
+                    + " artifact - a candidate outside it is invisible (open with a higher"
+                    + " maxClasses)");
+        }
         result.put("coverage", coverage(code));
         result.put("warnings", warnings);
         result.put("truncated", truncated);
@@ -465,6 +471,7 @@ final class EntryPoints {
         coverage.put("annotatedClasses", code.annotatedClasses());
         coverage.put("annotatedMethods", code.annotatedMethods());
         coverage.put("sites", code.siteCount());
+        coverage.put("lowerBound", code.classesCapped());
         return coverage;
     }
 

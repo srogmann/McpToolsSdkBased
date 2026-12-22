@@ -190,6 +190,9 @@ public final class CodeIndex {
     /** True once {@link #finish(ClassIndex)} has run. */
     private boolean finished;
 
+    /** True when the walk stopped at a class budget: this index is a lower bound. */
+    private boolean classesCapped;
+
     /**
      * Adds one parsed class: its method table and the call sites of every body.
      *
@@ -892,6 +895,24 @@ public final class CodeIndex {
      */
     public int instantiatedOutsideIndex() {
         return instantiatedOutsideIndex;
+    }
+
+    /**
+     * Marks the index as a lower bound (the walk stopped at {@code maxClasses} or
+     * {@code maxClassBytes}). Every answer read from it says so: a {@code found: false} from a
+     * capped index is no proof that the method is unreachable.
+     *
+     * @param capped true when a class budget ended the walk
+     */
+    void markClassesCapped(boolean capped) {
+        this.classesCapped = capped;
+    }
+
+    /**
+     * @return true when the walk stopped at a class budget, so this index is a lower bound
+     */
+    public boolean classesCapped() {
+        return classesCapped;
     }
 
     /**

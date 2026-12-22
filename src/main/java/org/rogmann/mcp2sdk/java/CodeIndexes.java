@@ -67,8 +67,8 @@ public final class CodeIndexes {
         boolean strings = opts.bool("strings", false);
         boolean strict = opts.bool("strict", false);
         ClassIndex.Refs refs = JsJavap.refsOption(opts);
-        String include = opts.string("include");
-        String exclude = opts.string("exclude");
+        List<String> include = JsJavap.globList(opts, "include");
+        List<String> exclude = JsJavap.globList(opts, "exclude");
 
         List<JavapCache.SourceState> states = new ArrayList<>();
         List<String> labels = new ArrayList<>();
@@ -83,8 +83,8 @@ public final class CodeIndexes {
         }
         ClassWalker.Options walkOpts = new ClassWalker.Options(nestedDepth, include, exclude, null,
                 maxClasses, maxClassBytes, countAll);
-        String shape = shapeOf(nestedDepth, include, exclude, maxClasses, maxClassBytes, countAll,
-                strings, refs);
+        String shape = JsJavap.shapeOf(nestedDepth, include, exclude, maxClasses, maxClassBytes,
+                countAll, strings, refs);
         JavapCache.IndexKey key = new JavapCache.IndexKey("code", labels, byteHashes, shape);
         JavapCache.Acquired acquired = JavapCache.instance().acquire(key, states,
                 () -> build(list, walkOpts, strings, refs));
@@ -147,7 +147,13 @@ public final class CodeIndexes {
         result.put("buildMillis", entry.state().buildMillis());
         result.put("failed", build.failed());
         result.put("truncated", build.truncated());
-        result.put("notes", new ArrayList<>(build.notes()));
+        result.put("lowerBound", build.truncated());
+        List<String> notes = new ArrayList<>(build.notes());
+        String limitNote = JsJavap.limitNoteText(build.classBuild(), code.classCount());
+        if (limitNote != null) {
+            notes.add(limitNote);
+        }
+        result.put("notes", notes);
         return result;
     }
 
@@ -201,6 +207,8 @@ public final class CodeIndexes {
         });
         long walkMillis = System.currentTimeMillis() - started;
         code.finish(classes);
+        // one walk, two views: a capped walk is a lower bound in both
+        code.markClassesCapped(walker.truncated());
         if (!walkOpts.countAll() && walker.stopped()) {
             walker.note("the walk stopped at a limit (countAll: false): later answers cover the"
                     + " classes read here, not the artifact");
@@ -222,15 +230,13 @@ public final class CodeIndexes {
         CodeIndexBuild build = of(entry.handle());
         CodeIndex code = build.code();
         List<String> notes = new ArrayList<>(build.notes());
-        if (build.truncated()) {
-            if (build.totalKnown()) {
-                notes.add("a limit was reached: the index holds " + code.classCount() + " of "
-                        + build.classEntries() + " classes present - later answers are a lower"
-                        + " bound; raise maxClasses (max " + JsJavap.MAX_CLASSES_LIMIT + ")");
-            } else {
-                notes.add("a limit stopped the walk: the index holds " + code.classCount()
-                        + " classes, more are present - open with {countAll: true} to count them");
-            }
+        String limitNote = JsJavap.limitNoteText(build.classBuild(), code.classCount());
+        if (limitNote != null) {
+            notes.add(limitNote);
+        }
+        String oversize = JavapCache.oversizeNote(entry);
+        if (oversize != null) {
+            notes.add(oversize);
         }
         if (code.indyUnresolved() > 0) {
             notes.add(code.indyUnresolved() + " of " + code.indySites() + " invokedynamic sites"
@@ -282,6 +288,7 @@ public final class CodeIndexes {
                 acquired.outcome() == JavapCache.Outcome.REUSED ? 0L : build.walkMillis());
         result.put("buildMillis", entry.state().buildMillis());
         result.put("truncated", build.truncated());
+        result.put("lowerBound", build.truncated());
         result.put("notes", notes);
         return result;
     }
@@ -302,20 +309,5 @@ public final class CodeIndexes {
             rows.add(row);
         }
         return rows;
-    }
-
-    /**
-     * @return the canonical text of the options that shape a code index (part of the cache key)
-     */
-    private static String shapeOf(int nestedDepth, String include, String exclude, int maxClasses,
-            long maxClassBytes, boolean countAll, boolean strings, ClassIndex.Refs refs) {
-        return "nested=" + nestedDepth
-                + ";include=" + (include == null ? "-" : include)
-                + ";exclude=" + (exclude == null ? "-" : exclude)
-                + ";maxClasses=" + maxClasses
-                + ";maxClassBytes=" + maxClassBytes
-                + ";countAll=" + countAll
-                + ";strings=" + strings
-                + ";refs=" + refs.name();
     }
 }

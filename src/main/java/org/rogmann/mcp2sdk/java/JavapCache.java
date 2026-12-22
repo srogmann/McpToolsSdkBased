@@ -862,6 +862,27 @@ final class JavapCache {
     }
 
     /**
+     * The note for an index that is larger than the byte budget - the answer of {@code open} says
+     * it in {@code exceedsBudget}, but what that means for the next call (kept alone, or not kept
+     * at all) is what a caller needs to know before asking the next question.
+     *
+     * @param entry a live entry
+     * @return the note, or {@code null} when the index fits the budget
+     */
+    static String oversizeNote(Entry entry) {
+        if (!entry.state().exceedsBudget()) {
+            return null;
+        }
+        return "the index needs " + megabytes(entry.state().memoryBytes()) + ", more than the cache"
+                + " budget of " + budgetMegabytes() + " - "
+                + (entry.state().cached()
+                        ? "it is kept alone (every other index was evicted)"
+                        : "it is kept for this call only")
+                + "; raise -D" + PROP_MB + " to keep it"
+                + (entry.state().cached() ? " beside other indexes" : "");
+    }
+
+    /**
      * @return the number of indexes kept
      */
     int budgetEntries() {

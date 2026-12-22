@@ -118,7 +118,7 @@ final class DispatchSets {
             result.put("targets", List.of());
             result.put("counts", Map.of("subtypes", 0, "closure", 0, "declarations", 0,
                     "missingSupertypes", 0));
-            result.put("coverage", coverage(code, dispatch.key()));
+            putCoverage(result, code, dispatch.key(), notes);
             result.put("warnings", warnings);
             result.put("truncated", false);
             result.put("notes", notes);
@@ -203,7 +203,7 @@ final class DispatchSets {
         counts.put("instantiatedClasses", Hierarchy.instantiatedIn(code, closure));
         counts.put("missingSupertypes", missing.size());
         result.put("counts", counts);
-        result.put("coverage", coverage(code, dispatch.key()));
+        putCoverage(result, code, dispatch.key(), notes);
         result.put("warnings", warnings);
         result.put("truncated", truncated);
         result.put("notes", notes);
@@ -334,6 +334,33 @@ final class DispatchSets {
         coverage.put("indyUnresolved", code.indyUnresolved());
         coverage.put("instantiatedClasses", code.instantiatedClasses());
         coverage.put("dispatch", mode);
+        coverage.put("lowerBound", code.classesCapped());
         return coverage;
+    }
+
+    /**
+     * Puts {@code coverage} into an answer and - when the index is a lower bound - the note that
+     * says so.
+     *
+     * <p>
+     * {@code javaxref.open} reports a capped walk once ({@code truncated}, {@code notes}). Every
+     * answer read from that index has to repeat it: a {@code found: false} or a path that is not
+     * found is a statement about the walked part of the artifact, and a caller who does not know
+     * the part was cut reads it as a statement about the program.
+     * </p>
+     * @param result the answer
+     * @param code   the code index the answer was read from
+     * @param mode   the dispatch mode in force
+     * @param notes  the note list of the answer
+     */
+    static void putCoverage(Map<String, Object> result, CodeIndex code, String mode,
+            List<String> notes) {
+        result.put("coverage", coverage(code, mode));
+        if (code.classesCapped()) {
+            notes.add("the index is a lower bound: the walk stopped at a class budget, so this"
+                    + " answer covers " + code.classCount() + " classes of the artifact -"
+                    + " reopen with a higher maxClasses / maxClassBytes (javaxref.open) to"
+                    + " see the rest");
+        }
     }
 }

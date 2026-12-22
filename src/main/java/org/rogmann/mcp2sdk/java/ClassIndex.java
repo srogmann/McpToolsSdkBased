@@ -2,9 +2,11 @@ package org.rogmann.mcp2sdk.java;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -32,6 +34,9 @@ import java.util.Set;
  * </p>
  */
 public final class ClassIndex {
+
+    /** How many characters a near-miss name may be off ({@link #nearestNames}). */
+    private static final int MAX_TYPO_DISTANCE = 2;
 
     /**
      * Which reverse index the index builds, i.e. what a query can ask beyond the counters.
@@ -639,6 +644,117 @@ public final class ClassIndex {
      */
     public int size() {
         return rows.size();
+    }
+
+    /**
+     * Class names of this index that come closest to what a filter looked for.
+     *
+     * <p>
+     * An empty answer has several causes that look alike from outside: a typo, a difference in
+     * case (the globs and the {@code package} prefix are matched exactly, {@code contains} is not)
+     * or a class outside the indexed part. This names the near misses so that the first two can be
+     * told from the third - "no row matches, but the index has
+     * {@code com.example.WebController}" is a usable answer, an empty list is not.
+     * </p>
+     *
+     * <p>
+     * Two passes: names that contain the wanted text in <em>another</em> case or spelling, and -
+     * when there are none - names that are a typo away (edit distance up to 2, on the full or on
+     * the simple name). Only called on an empty answer, so the linear scan costs nothing on the
+     * normal path.
+     * </p>
+     *
+     * @param wanted what the caller looked for: a class name, a package prefix or a substring
+     * @param limit  how many names to return at most
+     * @return dotted class names, best first; empty when nothing is close
+     */
+    public List<String> nearestNames(String wanted, int limit) {
+        List<String> found = new ArrayList<>();
+        if (wanted == null || wanted.isBlank() || limit <= 0 || rows.isEmpty()) {
+            return found;
+        }
+        String needle = wanted.trim().toLowerCase(Locale.ROOT).replace('/', '.');
+        for (Row row : rows) {
+            String dotted = ClassFileReader.toDotted(row.internalName());
+            if (dotted.toLowerCase(Locale.ROOT).contains(needle)) {
+                found.add(dotted);
+                if (found.size() >= limit) {
+                    return found;
+                }
+            }
+        }
+        if (!found.isEmpty()) {
+            return found;
+        }
+        String simpleNeedle = dottedSimpleName(needle);
+        String innerNeedle = innerName(simpleNeedle);
+        List<String> names = new ArrayList<>();
+        List<Integer> distances = new ArrayList<>();
+        for (Row row : rows) {
+            String dotted = ClassFileReader.toDotted(row.internalName());
+            String lower = dotted.toLowerCase(Locale.ROOT);
+            String simple = dottedSimpleName(lower);
+            int distance = Math.min(editDistance(needle, lower),
+                    Math.min(editDistance(simpleNeedle, simple),
+                            editDistance(innerNeedle, innerName(simple))));
+            if (distance <= MAX_TYPO_DISTANCE) {
+                names.add(dotted);
+                distances.add(distance);
+            }
+        }
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < names.size(); i++) {
+            order.add(i);
+        }
+        order.sort(Comparator.<Integer>comparingInt(distances::get).thenComparing(names::get));
+        for (int i = 0; i < order.size() && found.size() < limit; i++) {
+            found.add(names.get(order.get(i)));
+        }
+        return found;
+    }
+
+    /**
+     * @param dotted a class name in dotted form
+     * @return the part after the last {@code .}
+     */
+    private static String dottedSimpleName(String dotted) {
+        return dotted.substring(dotted.lastIndexOf('.') + 1);
+    }
+
+    /**
+     * @param simple a simple class name ({@code Outer$Inner})
+     * @return the name after the last {@code $}, or the name itself
+     */
+    private static String innerName(String simple) {
+        int dollar = simple.lastIndexOf('$');
+        return dollar < 0 ? simple : simple.substring(dollar + 1);
+    }
+
+    /**
+     * Levenshtein edit distance of two names (case not folded - the caller folds).
+     *
+     * @param left  one name
+     * @param right the other name
+     * @return the number of insertions, deletions and substitutions
+     */
+    private static int editDistance(String left, String right) {
+        int[] previous = new int[right.length() + 1];
+        int[] current = new int[right.length() + 1];
+        for (int j = 0; j <= right.length(); j++) {
+            previous[j] = j;
+        }
+        for (int i = 1; i <= left.length(); i++) {
+            current[0] = i;
+            for (int j = 1; j <= right.length(); j++) {
+                int substitution = previous[j - 1]
+                        + (left.charAt(i - 1) == right.charAt(j - 1) ? 0 : 1);
+                current[j] = Math.min(substitution, Math.min(previous[j] + 1, current[j - 1] + 1));
+            }
+            int[] swap = previous;
+            previous = current;
+            current = swap;
+        }
+        return previous[right.length()];
     }
 
     /**
