@@ -1,5 +1,6 @@
 package org.rogmann.mcp2sdk.m2;
 
+import org.rogmann.mcp2sdk.WorkProject;
 import org.rogmann.mcp2sdk.utils.Globs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -7,10 +8,19 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -142,7 +152,10 @@ public final class M2Resolver {
             m.put("artifactId", artifactId);
             m.put("version", version);
             m.put("gav", gav());
-            m.put("jar", jar.toString());
+            // The path is the handle: rendered the way every result names a path
+            // (WorkProject.displayPath) - mount-prefixed when the repository is an add-on, else
+            // absolute - and accepted in both spellings by resolveJar.
+            m.put("jar", WorkProject.displayPath(jar));
             return m;
         }
     }
@@ -237,7 +250,7 @@ public final class M2Resolver {
         /** @return the operator-facing view (never a bare list, so the scope stays visible) */
         public Map<String, Object> toMap() {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("pom", pom.toString());
+            m.put("pom", WorkProject.displayPath(pom));
             m.put("scope", (includeScope == null) ? "test" : includeScope);
             m.put("entries", artifacts.size());
             if (!dropped.isEmpty()) {
@@ -295,7 +308,7 @@ public final class M2Resolver {
         // cannot end up talking about different files (docs/open-points.md §5).
         Path pom = PomWatch.anchor(pomPath);
         if (!Files.isRegularFile(pom)) {
-            throw new IOException("pom.xml not found: " + pom);
+            throw new IOException("pom.xml not found: " + WorkProject.displayPath(pom));
         }
         String filter = (includeScope == null || includeScope.isBlank())
                 ? null : includeScope.trim().toLowerCase(Locale.ROOT);
@@ -364,14 +377,10 @@ public final class M2Resolver {
      * </p>
      *
      * @param classpath the raw value of {@code mdep.outputFile}
+     * @param dropped   collects the entries that are not repository artifacts, may be null
      * @return the artifacts, in Maven order
      */
-    private static List<Artifact> parseClasspath(String classpath) {
-        return parseClasspath(classpath, null);
-    }
-
-    /** As {@link #parseClasspath(String)}, collecting what was left out into {@code dropped}. */
-    private static List<Artifact> parseClasspath(String classpath, List<Path> dropped) {
+    static List<Artifact> parseClasspath(String classpath, List<Path> dropped) {
         List<Artifact> out = new ArrayList<>();
         if (classpath.isEmpty()) {
             return out;
@@ -398,28 +407,56 @@ public final class M2Resolver {
     /**
      * Builds the artifact coordinates from a JAR path inside the repository, or {@code null}
      * if the path does not follow the repository layout.
+     * <p>
+     * {@code null} is the normal answer to "is this file a repository artifact?" - a caller
+     * asking about a classpath of unknown origin (a sibling module's {@code target/classes},
+     * a system-scoped jar) wants a no, not an error. That is why the plain misses below are not
+     * logged: they are asked once per classpath entry. The one {@code null} that is an anomaly -
+     * the file is there and cannot be resolved - leaves a debug line behind.
+     * </p>
      */
     public static Artifact artifactFromJarPath(Path jar, Path repoRoot) {
         if (!Files.isRegularFile(jar)) {
-            return null;
+            return null; // not a file: a directory, or an entry that no longer exists
         }
         // Containment must be checked explicitly: relativize() happily produces
         // "../elsewhere/..." for paths on the same volume, which the repository-layout
         // regex below would otherwise accept with a ".." groupId.
-        if (!jar.startsWith(repoRoot)) {
-            return null;
+        Path root = repoRoot;
+        Path relJar = jar;
+        if (!jar.startsWith(root)) {
+            // Same directory, two spellings (a symlinked ~/.m2 against a canonical add-on mount,
+            // see isInsideRepository). Relativize the real paths; the artifact keeps the path it
+            // was given, the caller passes it on unchanged.
+            try {
+                Path realJar = jar.toRealPath();
+                Path realRoot = repoRoot.toRealPath();
+                if (!realJar.startsWith(realRoot)) {
+                    return null; // same volume, but genuinely outside the repository
+                }
+                root = realRoot;
+                relJar = realJar;
+            } catch (IOException e) {
+                // The file exists but its real path cannot be resolved (an unreadable directory,
+                // the file vanishing between the stat and the walk). The answer is still "not an
+                // artifact", but this is the only way out of this method that had an error - it
+                // gets a line of its own instead of disappearing.
+                LOGGER.debug("m2: cannot resolve the real path of {} against {}: {}",
+                        jar, repoRoot, e.getMessage());
+                return null;
+            }
         }
-        String rel = repoRoot.relativize(jar).toString().replace(File.separatorChar, '/');
+        String rel = root.relativize(relJar).toString().replace(File.separatorChar, '/');
         Matcher m = REPO_PATH_PATTERN.matcher(rel);
         if (!m.matches()) {
-            return null;
+            return null; // not groupId/artifactId/version/file.jar - e.g. a .pom or a stray file
         }
         String groupId = m.group(1).replace('/', '.');
         String artifactId = m.group(2);
         String version = m.group(3);
         String fileName = m.group(4);
         if (!fileName.startsWith(artifactId + "-" + version)) {
-            return null;
+            return null; // right directory, wrong file name - a sibling artifact's jar
         }
         return new Artifact(groupId, artifactId, version, jar);
     }
@@ -474,7 +511,9 @@ public final class M2Resolver {
      * <ul>
      *   <li>{@code groupId:artifactId:version}</li>
      *   <li>a {@code jar} path string previously returned by {@code m2.list} / {@code m2.findClass}
-     *       (must stay inside the configured repository and end with {@code .jar})</li>
+     *       (must stay inside the configured repository and end with {@code .jar}) - in both
+     *       spellings this module hands out: the absolute path, and the mount-prefixed form
+     *       {@code /repository/org/slf4j/...} used when the repository is an add-on directory</li>
      * </ul>
      * @param handle the GAV or path
      * @param classifier optional classifier such as {@code sources} (GAV form only), may be null
@@ -487,11 +526,7 @@ public final class M2Resolver {
         }
         Path repo = repository();
         if (isCoordinateForm(handle)) {
-            String[] parts = handle.split(":");
-            if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
-                throw new IOException("Invalid GAV '" + handle
-                        + "' (expected groupId:artifactId:version)");
-            }
+            String[] parts = gavParts(handle);
             String groupPath = parts[0].replace('.', '/');
             String file = parts[1] + "-" + parts[2]
                     + (classifier == null || classifier.isEmpty() ? "" : "-" + classifier) + ".jar";
@@ -499,19 +534,48 @@ public final class M2Resolver {
                     .normalize();
             requireInsideRepository(jar, repo);
             if (!Files.isRegularFile(jar)) {
-                throw new IOException("JAR not found: " + jar
+                throw new IOException("JAR not found: " + WorkProject.displayPath(jar)
                         + ("sources".equals(classifier)
                             ? " (use m2.sources('" + handle + "') to download it)" : ""));
             }
             return jar;
         }
-        // Path form: must be inside the repository (containment check is the control).
-        Path jar = Path.of(handle).toAbsolutePath().normalize();
+        // Path form: must be inside the repository (containment check is the control). Both
+        // spellings a result of this module carries are accepted - an answer that cannot be
+        // passed back in would be a trap.
+        Path jar = resolvePathHandle(handle);
         requireInsideRepository(jar, repo);
         if (!jar.getFileName().toString().endsWith(".jar") || !Files.isRegularFile(jar)) {
-            throw new IOException("Not a JAR file in the repository: " + jar);
+            throw new IOException("Not a JAR file in the repository: "
+                    + WorkProject.displayPath(jar));
         }
         return jar;
+    }
+
+    /**
+     * Resolves the path form of a handle: an absolute path, or the mount-prefixed form
+     * {@code /mountName/...} of a configured add-on directory ({@link WorkProject}).
+     * <p>
+     * A prefix that names no configured mount is left alone, so the containment check afterwards
+     * refuses it with its own message ("outside the configured Maven repository") instead of a
+     * "not found" that would suggest the repository had been searched.
+     * </p>
+     * @param handle the path form of a handle
+     * @return the absolute path the handle names
+     */
+    private static Path resolvePathHandle(String handle) {
+        String h = handle.trim();
+        if (h.startsWith("/")) {
+            String rest = h.substring(1);
+            int slash = rest.indexOf('/');
+            String mountName = slash < 0 ? rest : rest.substring(0, slash);
+            Path mountRoot = mountName.isEmpty() ? null : WorkProject.addonPath(mountName);
+            if (mountRoot != null) {
+                String relative = slash < 0 ? "" : rest.substring(slash + 1);
+                return mountRoot.resolve(relative).normalize();
+            }
+        }
+        return Path.of(h).toAbsolutePath().normalize();
     }
 
     /**
@@ -535,9 +599,34 @@ public final class M2Resolver {
     }
 
     private static void requireInsideRepository(Path jar, Path repo) throws IOException {
-        if (!jar.startsWith(repo)) {
-            throw new IOException("Path is outside the configured Maven repository (" + repo
-                    + "): " + jar);
+        if (!isInsideRepository(jar, repo)) {
+            throw new IOException("Path is outside the configured Maven repository ("
+                    + WorkProject.displayPath(repo) + "): " + WorkProject.displayPath(jar));
+        }
+    }
+
+    /**
+     * Whether a path lies inside the repository root.
+     * <p>
+     * The comparison is repeated after resolving symbolic links: the configured repository
+     * ({@code tools.m2.repository}) is a plain normalized path while an add-on mount is canonical
+     * ({@code WorkProject}) - on a system where {@code ~/.m2} is a link, the two spellings of one
+     * directory differ, and a handle this module handed out must not be refused for that.
+     * </p>
+     * @param jar the path to check
+     * @param repo the repository root
+     * @return true if the path lies inside the repository
+     */
+    private static boolean isInsideRepository(Path jar, Path repo) {
+        Path j = jar.toAbsolutePath().normalize();
+        Path r = repo.toAbsolutePath().normalize();
+        if (j.startsWith(r)) {
+            return true;
+        }
+        try {
+            return j.toRealPath().startsWith(r.toRealPath());
+        } catch (IOException e) {
+            return false;
         }
     }
 
@@ -545,6 +634,300 @@ public final class M2Resolver {
     public static Artifact resolveArtifact(String handle, String classifier) throws IOException {
         Path jar = resolveJar(handle, classifier);
         return artifactFromJarPath(jar, repository());
+    }
+
+    /**
+     * Splits a coordinate handle into groupId, artifactId and version.
+     * @param handle {@code groupId:artifactId:version}
+     * @return the three parts, none empty
+     * @throws IOException if the handle is not three non-empty parts
+     */
+    private static String[] gavParts(String handle) throws IOException {
+        String[] parts = handle.trim().split(":", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
+            throw new IOException("Invalid GAV '" + handle
+                    + "' (expected groupId:artifactId:version)");
+        }
+        return parts;
+    }
+
+    // ---------------------------------------------------------------
+    // Static artifact lookup (no Maven process, no guard)
+    // ---------------------------------------------------------------
+
+    /** Default extension of the artifact lookup ({@code m2.artifact}). */
+    public static final String DEFAULT_EXTENSION = "jar";
+
+    /**
+     * What an artifact handle names: the file derived from the repository layout, plus the
+     * coordinates when the handle (or the path) carries them.
+     */
+    private record ArtifactFile(Path repo, Path file, String groupId, String artifactId,
+                                String version, String extension, String classifier) {
+
+        /** The version directory the file lies in. */
+        Path versionDir() {
+            return file.getParent();
+        }
+
+        /** The coordinate string, or null when the handle was a path without repository layout. */
+        String gav() {
+            return groupId == null ? null : groupId + ":" + artifactId + ":" + version;
+        }
+    }
+
+    /**
+     * Derives the file of an artifact from the repository layout - no existence check and no
+     * Maven process. {@code m2.artifact} is a lookup, not a resolution: what it reports is what
+     * is on disk, not what {@code mvn} would choose.
+     *
+     * @param handle coordinate ({@code groupId:artifactId:version}) or a repository path
+     * @param extension file extension, default {@link #DEFAULT_EXTENSION}
+     * @param classifier optional classifier such as {@code sources}
+     * @return the derived file and coordinates
+     */
+    private static ArtifactFile artifactFile(String handle, String extension, String classifier)
+            throws IOException {
+        if (handle == null || handle.isBlank()) {
+            throw new IOException("artifact handle is required"
+                    + " (groupId:artifactId:version or a file path inside the repository)");
+        }
+        Path repo = repository();
+        String ext = token(extension, "extension");
+        String cls = token(classifier, "classifier");
+        if (!isCoordinateForm(handle)) {
+            if (ext != null || cls != null) {
+                throw new IOException("options 'extension' and 'classifier' need a coordinate "
+                        + "handle (groupId:artifactId:version) - a path already names the file");
+            }
+            Path file = resolvePathHandle(handle);
+            requireInsideRepository(file, repo);
+            String name = file.getFileName().toString();
+            int dot = name.lastIndexOf('.');
+            String extFromName = dot > 0 ? name.substring(dot + 1) : null;
+            Artifact a = artifactFromJarPath(file, repo);
+            if (a != null) {
+                return new ArtifactFile(repo, file, a.groupId(), a.artifactId(), a.version(),
+                        extFromName, null);
+            }
+            return new ArtifactFile(repo, file, null, null, null, extFromName, null);
+        }
+        String[] parts = gavParts(handle);
+        String extUsed = ext == null ? DEFAULT_EXTENSION : ext;
+        String fileName = parts[1] + "-" + parts[2] + (cls == null ? "" : "-" + cls) + "." + extUsed;
+        Path file = repo.resolve(parts[0].replace('.', '/')).resolve(parts[1]).resolve(parts[2])
+                .resolve(fileName).normalize();
+        requireInsideRepository(file, repo);
+        return new ArtifactFile(repo, file, parts[0], parts[1], parts[2], extUsed, cls);
+    }
+
+    /**
+     * Validates an extension or a classifier: one plain path segment, so that neither can steer
+     * the lookup out of the artifact's version directory.
+     * @return the trimmed value, or null for a blank one
+     */
+    private static String token(String value, String what) throws IOException {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String v = value.trim();
+        if (!v.matches("[A-Za-z0-9][A-Za-z0-9._-]*")) {
+            throw new IOException("Invalid " + what + " '" + value
+                    + "' (letters, digits, '.', '_' and '-'; no path separator)");
+        }
+        return v;
+    }
+
+    /**
+     * Reports what lies on disk for an artifact of the local repository - <b>without starting
+     * Maven</b>, hence without a guard decision and without a network.
+     *
+     * <p>
+     * Three limits are part of the answer, not a gap in it. (1) It is a statement about
+     * {@link #repository()}, not about what a {@code mvn} run would resolve - a
+     * {@code settings.xml} {@code <localRepository>} or a different {@code -Dmaven.repo.local}
+     * points Maven somewhere else. (2) A {@code -SNAPSHOT} version whose artifact was only
+     * downloaded is not named {@code a-1.0-SNAPSHOT.jar} but a timestamped file; the latter is
+     * listed under {@code snapshotFiles} and no claim is made about which one Maven would use.
+     * (3) "The file is there" is not "Maven will use it offline": the sidecars
+     * {@code _remote.repositories} and {@code *.lastUpdated} next to it decide that, so they are
+     * reported.
+     * </p>
+     *
+     * @param handle coordinate or repository path
+     * @param extension file extension, null for {@link #DEFAULT_EXTENSION}
+     * @param classifier optional classifier
+     * @param withSha1 compute the SHA-1 of the file (costs one read of the file)
+     * @return the report
+     */
+    public static Map<String, Object> artifactInfo(String handle, String extension,
+                                                   String classifier, boolean withSha1)
+            throws IOException {
+        ArtifactFile a = artifactFile(handle, extension, classifier);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("found", false);
+        m.put("source", "static");
+        m.put("gav", a.gav());
+        m.put("extension", a.extension());
+        m.put("classifier", a.classifier());
+        m.put("path", WorkProject.displayPath(a.file()));
+        m.put("repository", WorkProject.displayPath(a.repo()));
+        boolean isSnapshot = a.version() != null && a.version().endsWith("-SNAPSHOT");
+        m.put("isSnapshot", isSnapshot);
+
+        String computedSha1 = null;
+        try {
+            if (Files.isRegularFile(a.file())) {
+                long size = Files.size(a.file());
+                String modified = Files.getLastModifiedTime(a.file()).toInstant().toString();
+                if (withSha1) {
+                    computedSha1 = sha1Hex(a.file());
+                }
+                m.put("found", true);
+                m.put("size", size);
+                m.put("lastModified", modified);
+                if (computedSha1 != null) {
+                    m.put("sha1", computedSha1);
+                }
+            }
+        } catch (IOException e) {
+            // The file vanished between the check and the stat, or cannot be read. "Not found"
+            // is then the honest answer, and the reason is worth a line of its own.
+            LOGGER.debug("m2: cannot read {}: {}", a.file(), e.getMessage());
+        }
+
+        Map<String, Object> sha1File = sha1File(a.file());
+        if (computedSha1 != null && sha1File.get("value") instanceof String sidecar) {
+            sha1File.put("matches", sidecar.equals(computedSha1));
+        }
+        m.put("sha1File", sha1File);
+
+        Map<String, Object> sidecars = new LinkedHashMap<>();
+        sidecars.put("_remote.repositories",
+                Files.isRegularFile(a.versionDir().resolve("_remote.repositories")));
+        sidecars.put("lastUpdated", Files.isRegularFile(
+                a.file().resolveSibling(a.file().getFileName() + ".lastUpdated")));
+        m.put("sidecars", sidecars);
+
+        boolean found = Boolean.TRUE.equals(m.get("found"));
+        if (isSnapshot && !found) {
+            List<String> snapshots = snapshotFiles(a);
+            if (!snapshots.isEmpty()) {
+                m.put("snapshotFiles", snapshots);
+                m.put("hint", "timestamped snapshot files are present; this lookup reports what "
+                        + "is on disk and does not decide which of them Maven would resolve");
+            }
+        }
+        if (!found && Boolean.TRUE.equals(sidecars.get("lastUpdated"))) {
+            m.put("hint", "Maven attempted a download and recorded a failure in a .lastUpdated "
+                    + "file - the artifact is not in the repository");
+        }
+        return m;
+    }
+
+    /**
+     * Whether an artifact exists in the local repository - the cheap form of
+     * {@link #artifactInfo}: no size, no timestamp, no hash.
+     *
+     * @param handle coordinate or repository path
+     * @param extension file extension, null for {@link #DEFAULT_EXTENSION}
+     * @param classifier optional classifier
+     * @return {@code found} with the path, in the same form as the other results
+     */
+    public static Map<String, Object> artifactExists(String handle, String extension,
+                                                     String classifier) throws IOException {
+        ArtifactFile a = artifactFile(handle, extension, classifier);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("found", Files.isRegularFile(a.file()));
+        m.put("source", "static");
+        m.put("gav", a.gav());
+        m.put("extension", a.extension());
+        m.put("classifier", a.classifier());
+        m.put("path", WorkProject.displayPath(a.file()));
+        return m;
+    }
+
+    /** SHA-1 of a file as lowercase hex - the form Maven's own {@code .sha1} files carry. */
+    private static String sha1Hex(Path file) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-1");
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-1 is required of every JVM; if it is gone, this is a broken runtime, not input.
+            throw new IllegalStateException("SHA-1 is not available in this JVM", e);
+        }
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * The repository's own checksum file next to an artifact ({@code a-1.0.jar.sha1}). Maven
+     * writes it when it downloads an artifact; a locally installed one usually has none. The
+     * compare with the computed hash is reported as {@code matches}, never enforced - the file
+     * is third-party content.
+     */
+    private static Map<String, Object> sha1File(Path file) {
+        Path sidecar = file.resolveSibling(file.getFileName() + ".sha1");
+        Map<String, Object> m = new LinkedHashMap<>();
+        boolean present = Files.isRegularFile(sidecar);
+        m.put("present", present);
+        if (!present) {
+            return m;
+        }
+        try {
+            // Maven writes "<hex>" or "<hex>  <file name>"; the hash is the first token.
+            String value = Files.readString(sidecar).trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+            m.put("value", value);
+        } catch (IOException | RuntimeException e) {
+            m.put("value", null);
+            LOGGER.debug("m2: cannot read the checksum file next to {}: {}", file, e.getMessage());
+        }
+        return m;
+    }
+
+    /**
+     * Timestamped snapshot files of the artifact in its version directory, e.g.
+     * {@code a-1.0-20231201.123456-1.jar}. Names only, sorted - a timestamped snapshot is what a
+     * download leaves behind, and deciding which one is current is Maven's business.
+     */
+    private static List<String> snapshotFiles(ArtifactFile a) {
+        if (a.artifactId() == null || a.version() == null || a.extension() == null) {
+            return List.of();
+        }
+        Path dir = a.versionDir();
+        if (!Files.isDirectory(dir)) {
+            return List.of();
+        }
+        String base = a.version().substring(0, a.version().length() - "-SNAPSHOT".length());
+        String prefix = a.artifactId() + "-" + base + "-";
+        String suffix = "." + a.extension();
+        Pattern stamp = Pattern.compile("\\d{8}\\.\\d{6}-\\d+"
+                + (a.classifier() == null ? "" : "-" + Pattern.quote(a.classifier())));
+        List<String> names = new ArrayList<>();
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
+            for (Path p : entries) {
+                String name = p.getFileName().toString();
+                if (!name.startsWith(prefix) || !name.endsWith(suffix)
+                        || name.length() <= prefix.length() + suffix.length()) {
+                    continue;
+                }
+                String middle = name.substring(prefix.length(), name.length() - suffix.length());
+                if (stamp.matcher(middle).matches()) {
+                    names.add(name);
+                }
+            }
+        } catch (IOException e) {
+            LOGGER.debug("m2: cannot list the version directory of {}: {}", dir, e.getMessage());
+            return List.of();
+        }
+        names.sort(Comparator.naturalOrder());
+        return List.copyOf(names);
     }
 
     // ---------------------------------------------------------------
@@ -606,7 +989,7 @@ public final class M2Resolver {
         all.sort(Comparator.naturalOrder());
         boolean truncated = all.size() > limit;
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("jar", jar.toString());
+        result.put("jar", WorkProject.displayPath(jar));
         result.put("entries", truncated ? all.subList(0, limit) : all);
         result.put("total", all.size());
         result.put("truncated", truncated);
@@ -663,7 +1046,8 @@ public final class M2Resolver {
         Map<String, Object> miss = new LinkedHashMap<>();
         miss.put("found", false);
         miss.put("className", className);
-        miss.put("message", "Class not found on the compile classpath of " + pomPath);
+        miss.put("message", "Class not found on the classpath of "
+                + WorkProject.displayPath(PomWatch.anchor(pomPath)));
         return miss;
     }
 
@@ -673,6 +1057,416 @@ public final class M2Resolver {
         m.put("artifact", a.toMap());
         m.put("entry", entry);
         return m;
+    }
+
+    // ---------------------------------------------------------------
+    // Static class lookup over a candidate list (no Maven process)
+    // ---------------------------------------------------------------
+
+    /** Default and upper bound of the candidate count of the static class lookup. */
+    public static final int DEFAULT_MAX_CANDIDATES = 200;
+    public static final int MAX_CANDIDATES = 2000;
+
+    /** How many files the group walk visits at most before it reports truncation. */
+    private static final int MAX_WALK_FILES = 20000;
+
+    /** How many version choices {@code chosenAmong} names before it only counts them. */
+    private static final int MAX_CHOSEN_SHOWN = 20;
+
+    /**
+     * What to scan: an explicit candidate list, or one bounded subtree of the repository.
+     *
+     * @param jars             candidate handles (GAV or repository path), or null
+     * @param group            groupId whose subtree is walked, or null
+     * @param artifactId       optional exact artifactId filter (subtree mode only)
+     * @param allVersions      true: every version of an artifact, false: only the newest one
+     * @param includeSnapshots whether {@code -SNAPSHOT} versions take part
+     * @param orderByVersion   what "newest" means: version order, or local modification time
+     * @param maxJars          how many JARs are opened at most
+     */
+    public record FindOptions(List<String> jars, String group, String artifactId,
+                              boolean allVersions, boolean includeSnapshots,
+                              boolean orderByVersion, int maxJars) {
+    }
+
+    /**
+     * One JAR that was selected for the scan.
+     *
+     * @param ga      {@code groupId:artifactId} (null for an explicit path handle outside the
+     *                repository layout)
+     * @param version the version, may be null
+     * @param jar     the file
+     */
+    private record Candidate(String ga, String version, Path jar) {
+
+        /** {@code groupId:artifactId:version}, or null if the handle carried no coordinates. */
+        String gav() {
+            return ga == null || version == null ? null : ga + ":" + version;
+        }
+    }
+
+    /** What the subtree walk and the version selection produced. */
+    private record SubtreeSelection(List<Candidate> candidates,
+                                    List<Map<String, Object>> chosenAmong, int chosenTotal,
+                                    int notScanned, boolean truncated, String note) {
+    }
+
+    /**
+     * Looks a class up in a <b>candidate list</b> - no Maven process, no classpath resolution.
+     * <p>
+     * "Does JAR X contain class Y" is a lookup in the ZIP central directory
+     * ({@link JarFile#getJarEntry}) - no class file is parsed, no byte of a class is read. The
+     * cost is paid per <em>opened</em> JAR (a few milliseconds each), not per class, so the
+     * candidates must come from a list or from one bounded subtree: a walk over the whole
+     * repository (tens of thousands of JARs) is minutes of I/O for a question that is almost
+     * always about a handful of artifacts.
+     * </p>
+     *
+     * @param className fully qualified class name
+     * @param o         the candidates and how to choose them (see {@link FindOptions})
+     * @return the result; {@code scanned} / {@code notScanned} / {@code errors} say how far the
+     *         scan really got, {@code chosenAmong} shows which versions were compared
+     */
+    public static Map<String, Object> findClassStatic(String className, FindOptions o)
+            throws IOException {
+        if (className == null || className.isBlank()) {
+            throw new IOException("class name is required (fully qualified, e.g. java.util.List)");
+        }
+        Path repo = repository();
+        List<Candidate> selected;
+        Map<String, Object> selection = new LinkedHashMap<>();
+        List<Map<String, Object>> chosenAmong = List.of();
+        int chosenTotal = 0;
+        int notScanned = 0;
+        boolean truncated = false;
+
+        if (o.jars() != null && !o.jars().isEmpty()) {
+            selected = new ArrayList<>();
+            for (String handle : o.jars()) {
+                Path jar = resolveJar(handle, null);
+                Artifact a = artifactFromJarPath(jar, repo);
+                selected.add(new Candidate(
+                        a == null ? null : a.groupId() + ":" + a.artifactId(),
+                        a == null ? null : a.version(), jar));
+            }
+            selection.put("mode", "jars");
+        } else if (o.group() != null && !o.group().isBlank()) {
+            SubtreeSelection sub = selectSubtree(o, repo);
+            selected = sub.candidates();
+            chosenAmong = sub.chosenAmong();
+            chosenTotal = sub.chosenTotal();
+            notScanned = sub.notScanned();
+            truncated = sub.truncated();
+            selection.put("mode", "subtree");
+            selection.put("group", o.group());
+            if (o.artifactId() != null) {
+                selection.put("artifactId", o.artifactId());
+            }
+            selection.put("versions", o.allVersions() ? "all" : "newest");
+            selection.put("order", o.orderByVersion() ? "version" : "mtime");
+            selection.put("includeSnapshots", o.includeSnapshots());
+            if (sub.note() != null) {
+                selection.put("note", sub.note());
+            }
+        } else {
+            throw new IOException("m2.findClass needs a classpath POM, {jars:[...]} or "
+                    + "{group:'...'} - the repository is never walked as a whole");
+        }
+
+        int limit = o.maxJars() > 0 ? o.maxJars() : DEFAULT_MAX_CANDIDATES;
+        if (selected.size() > limit) {
+            notScanned += selected.size() - limit;
+            selected = new ArrayList<>(selected.subList(0, limit));
+            truncated = true;
+        }
+
+        String classEntry = className.replace('.', '/') + ".class";
+        String sourceEntry = className.replace('.', '/') + ".java";
+        List<Map<String, Object>> hits = new ArrayList<>();
+        int scanned = 0;
+        int errors = 0;
+        for (Candidate c : selected) {
+            try (JarFile jarFile = new JarFile(c.jar().toFile())) {
+                scanned++;
+                String entry = jarFile.getJarEntry(classEntry) != null ? classEntry
+                        : (jarFile.getJarEntry(sourceEntry) != null ? sourceEntry : null);
+                if (entry != null) {
+                    Map<String, Object> hit = new LinkedHashMap<>();
+                    hit.put("gav", c.gav());
+                    hit.put("version", c.version());
+                    hit.put("jar", WorkProject.displayPath(c.jar()));
+                    hit.put("entry", entry);
+                    hits.add(hit);
+                }
+            } catch (IOException e) {
+                errors++;
+                LOGGER.debug("m2: unreadable JAR {}: {}", c.jar(), e.getMessage());
+            }
+        }
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("className", className);
+        m.put("source", "static");
+        m.put("found", !hits.isEmpty());
+        if (!hits.isEmpty()) {
+            Map<String, Object> first = hits.get(0);
+            m.put("gav", first.get("gav"));
+            m.put("jar", first.get("jar"));
+            m.put("entry", first.get("entry"));
+        }
+        m.put("hits", hits);
+        m.put("candidates", selected.size());
+        m.put("scanned", scanned);
+        m.put("notScanned", notScanned);
+        m.put("errors", errors);
+        m.put("selection", selection);
+        if (!chosenAmong.isEmpty()) {
+            m.put("chosenAmong", chosenAmong);
+            m.put("chosenAmongTotal", chosenTotal);
+        }
+        if (truncated) {
+            m.put("truncated", true);
+            m.put("message", "only " + selected.size() + " of the " + (selected.size() + notScanned)
+                    + " candidates were scanned (maxJars " + limit + ")");
+        }
+        return m;
+    }
+
+    /**
+     * Collects the candidates of one group (and its subgroups) and picks the versions.
+     * <p>
+     * Which version is "the newest" is a decision, and it is reported: the answer names the
+     * candidates it chose among ({@code chosenAmong}), so a wrong pick is visible instead of
+     * silent. {@code orderByVersion} uses {@link #compareVersions}, a deliberate subset of
+     * Maven's version order: numeric segments numerically, the qualifier order
+     * {@code alpha < beta < milestone < rc < snapshot < release < sp}, {@code Final}/{@code GA}
+     * equal to a plain release. Not covered: date-based schemes and exotic qualifiers - they
+     * compare lexically, which is exactly what {@code chosenAmong} lets a reader check.
+     * </p>
+     */
+    private static SubtreeSelection selectSubtree(FindOptions o, Path repo) throws IOException {
+        Path start = repo.resolve(o.group().trim().replace('.', '/')).normalize();
+        if (!start.startsWith(repo) || !Files.isDirectory(start)) {
+            return new SubtreeSelection(List.of(), List.of(), 0, 0, false,
+                    "no directory for group '" + o.group() + "' in the local repository");
+        }
+        List<Path> jars = new ArrayList<>();
+        int[] visited = {0};
+        boolean[] walkTruncated = {false};
+        Files.walkFileTree(start, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (++visited[0] > MAX_WALK_FILES) {
+                    walkTruncated[0] = true;
+                    return FileVisitResult.TERMINATE;
+                }
+                if (file.getFileName().toString().endsWith(".jar")) {
+                    jars.add(file);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException e) {
+                LOGGER.debug("m2: cannot visit {}: {}", file, e.getMessage());
+                return FileVisitResult.CONTINUE;
+            }
+        });
+
+        Map<String, List<Candidate>> byGa = new LinkedHashMap<>();
+        int skippedSnapshots = 0;
+        for (Path jar : jars) {
+            Artifact a = artifactFromJarPath(jar, repo);
+            if (a == null) {
+                continue; // not repository layout (a stray file)
+            }
+            String plainName = a.artifactId() + "-" + a.version() + ".jar";
+            if (!jar.getFileName().toString().equals(plainName)) {
+                continue; // a classifier archive (-sources, -javadoc, -tests): not the artifact
+            }
+            if (o.artifactId() != null && !o.artifactId().equals(a.artifactId())) {
+                continue;
+            }
+            if (!o.includeSnapshots() && a.version().endsWith("-SNAPSHOT")) {
+                skippedSnapshots++;
+                continue;
+            }
+            // Grouped by groupId:artifactId, not by GAV: the versions of one artifact compete,
+            // that is the whole point of "newest".
+            String ga = a.groupId() + ":" + a.artifactId();
+            byGa.computeIfAbsent(ga, k -> new ArrayList<>())
+                    .add(new Candidate(ga, a.version(), jar));
+        }
+
+        List<Candidate> selected = new ArrayList<>();
+        List<Map<String, Object>> chosenAmong = new ArrayList<>();
+        int chosenTotal = 0;
+        for (Map.Entry<String, List<Candidate>> e : byGa.entrySet()) {
+            List<Candidate> group = e.getValue();
+            Comparator<Candidate> cmp = o.orderByVersion()
+                    ? (x, y) -> compareVersions(x.version(), y.version())
+                    : Comparator.comparingLong(x -> mtime(x.jar()));
+            group.sort(cmp);
+            // Newest first: the first hit of a scan is then the newest one.
+            Collections.reverse(group);
+            if (!o.allVersions() && group.size() > 1) {
+                List<String> versions = new ArrayList<>();
+                for (Candidate c : group) {
+                    versions.add(c.version());
+                }
+                chosenTotal++;
+                if (chosenAmong.size() < MAX_CHOSEN_SHOWN) {
+                    Map<String, Object> choice = new LinkedHashMap<>();
+                    choice.put("ga", e.getKey());
+                    choice.put("chosen", group.get(0).version());
+                    choice.put("among", versions);
+                    chosenAmong.add(choice);
+                }
+                selected.add(group.get(0));
+            } else {
+                selected.addAll(group);
+            }
+        }
+
+        String note = null;
+        if (walkTruncated[0]) {
+            note = "the walk stopped after " + MAX_WALK_FILES + " files";
+        }
+        if (skippedSnapshots > 0) {
+            note = (note == null ? "" : note + "; ") + skippedSnapshots
+                    + " SNAPSHOT jars skipped (includeSnapshots: true to scan them)";
+        }
+        return new SubtreeSelection(selected, chosenAmong, chosenTotal, 0, walkTruncated[0], note);
+    }
+
+    private static long mtime(Path jar) {
+        try {
+            return Files.getLastModifiedTime(jar).toMillis();
+        } catch (IOException e) {
+            LOGGER.debug("m2: no modification time for {}: {}", jar, e.getMessage());
+            return 0L;
+        }
+    }
+
+    /**
+     * Version order - a deliberate subset of Maven's {@code ComparableVersion}, written down so
+     * that its limits are visible: numeric segments are compared numerically, the qualifier order
+     * is {@code alpha < beta < milestone < rc < snapshot < release < sp} (with the usual aliases
+     * {@code a, b, m, cr, final, ga, release}), a number is newer than a qualifier, and a missing
+     * segment counts as {@code 0} next to a number and as "release" next to a qualifier - so
+     * {@code 1.0} equals {@code 1.0.0}, and {@code 1.0-SNAPSHOT} sorts before {@code 1.0}.
+     * Date-based versions and unknown qualifiers compare lexically.
+     *
+     * @return &lt; 0, 0 or &gt; 0 as {@code left} is older, equal or newer
+     */
+    static int compareVersions(String left, String right) {
+        List<String> a = versionTokens(left);
+        List<String> b = versionTokens(right);
+        int max = Math.max(a.size(), b.size());
+        for (int i = 0; i < max; i++) {
+            String x = i < a.size() ? a.get(i) : null;
+            String y = i < b.size() ? b.get(i) : null;
+            if (x == null && y == null) {
+                return 0;
+            }
+            if (x == null) {
+                x = isNumeric(y) ? "0" : "";
+            } else if (y == null) {
+                y = isNumeric(x) ? "0" : "";
+            }
+            int c = compareToken(x, y);
+            if (c != 0) {
+                return c;
+            }
+        }
+        return 0;
+    }
+
+    /** Splits a version at {@code . - _ +} and at digit/letter boundaries, normalising aliases. */
+    private static List<String> versionTokens(String version) {
+        List<String> tokens = new ArrayList<>();
+        if (version == null) {
+            return tokens;
+        }
+        StringBuilder current = new StringBuilder();
+        for (int i = 0; i < version.length(); i++) {
+            char c = version.charAt(i);
+            if (c == '.' || c == '-' || c == '_' || c == '+') {
+                if (!current.isEmpty()) {
+                    tokens.add(normalizeToken(current.toString()));
+                    current.setLength(0);
+                }
+                continue;
+            }
+            if (!current.isEmpty()
+                    && Character.isDigit(current.charAt(current.length() - 1)) != Character.isDigit(c)) {
+                tokens.add(normalizeToken(current.toString()));
+                current.setLength(0);
+            }
+            current.append(c);
+        }
+        if (!current.isEmpty()) {
+            tokens.add(normalizeToken(current.toString()));
+        }
+        return tokens;
+    }
+
+    private static String normalizeToken(String token) {
+        String t = token.toLowerCase(Locale.ROOT);
+        return switch (t) {
+            case "a" -> "alpha";
+            case "b" -> "beta";
+            case "m" -> "milestone";
+            case "cr" -> "rc";
+            case "final", "ga", "release" -> "";
+            default -> t;
+        };
+    }
+
+    private static boolean isNumeric(String token) {
+        if (token.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < token.length(); i++) {
+            if (!Character.isDigit(token.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int compareToken(String x, String y) {
+        boolean nx = isNumeric(x);
+        boolean ny = isNumeric(y);
+        if (nx && ny) {
+            return new BigInteger(x).compareTo(new BigInteger(y));
+        }
+        if (nx) {
+            return 1; // a number is newer than a qualifier
+        }
+        if (ny) {
+            return -1;
+        }
+        int rx = qualifierRank(x);
+        int ry = qualifierRank(y);
+        if (rx != ry) {
+            return Integer.compare(rx, ry);
+        }
+        return x.compareToIgnoreCase(y);
+    }
+
+    /** Maven's qualifier order; unknown qualifiers sort after the known ones. */
+    private static int qualifierRank(String token) {
+        return switch (token) {
+            case "alpha" -> 1;
+            case "beta" -> 2;
+            case "milestone" -> 3;
+            case "rc" -> 4;
+            case "snapshot" -> 5;
+            case "" -> 6;
+            case "sp" -> 7;
+            default -> 8;
+        };
     }
 
     // ---------------------------------------------------------------
@@ -723,11 +1517,12 @@ public final class M2Resolver {
                 }
             }
             if (!Files.isRegularFile(sourcesJar)) {
-                throw new IOException("Maven reported success but " + sourcesJar + " still does not exist");
+                throw new IOException("Maven reported success but "
+                        + WorkProject.displayPath(sourcesJar) + " still does not exist");
             }
         }
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("jar", sourcesJar.toString());
+        m.put("jar", WorkProject.displayPath(sourcesJar));
         m.put("alreadyPresent", already);
         return m;
     }

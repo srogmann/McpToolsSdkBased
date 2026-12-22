@@ -1,8 +1,11 @@
-package org.rogmann.mcp2sdk.js;
+package org.rogmann.mcp2sdk.m2;
 
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
+import org.rogmann.mcp2sdk.js.GraalProxies;
+import org.rogmann.mcp2sdk.js.JsModuleInterface;
+import org.rogmann.mcp2sdk.js.JsUserRuntimeException;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -38,7 +41,8 @@ public class JsM2Bridge implements JsModuleInterface {
     @Override
     public String getSummary() {
         return "`m2.help()` explains read-only Maven repository access"
-                + " (classpath of a pom.xml, dependency tree, JAR entry reads)";
+                + " (classpath of a pom.xml, dependency tree, static artifact lookup, JAR entry"
+                + " reads)";
     }
 
     @Override
@@ -88,11 +92,46 @@ public class JsM2Bridge implements JsModuleInterface {
                     unchecked(() -> JsM2.tree(args[0].asString(), optionMap(args, 1))));
         });
 
-        // findClass(className, pom)
+        // findClass(className, pom) - Maven classpath; or findClass(className, {jars|group, ...})
+        // - a candidate list, no Maven process. The second argument decides which one: a string
+        // is a POM path, an object is the static lookup.
         methods.put("findClass", (ProxyExecutable) args -> {
-            requireArgs(args, 2, "m2.findClass(className, pom)");
+            requireArgs(args, 2, "m2.findClass(className, pom | {jars|group, ...})");
+            String className = args[0].asString();
+            if (args[1] != null && args[1].isString()) {
+                return GraalProxies.toProxyObject(
+                        unchecked(() -> JsM2.findClass(className, args[1].asString())));
+            }
             return GraalProxies.toProxyObject(
-                    unchecked(() -> JsM2.findClass(args[0].asString(), args[1].asString())));
+                    unchecked(() -> JsM2.findClassStatic(className, optionMap(args, 1))));
+        });
+
+        // artifact(handle[, options]) - static lookup, no Maven process
+        methods.put("artifact", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "m2.artifact(handle[, {extension, classifier, sha1}])");
+            return GraalProxies.toProxyObject(
+                    unchecked(() -> JsM2.artifact(args[0].asString(), optionMap(args, 1))));
+        });
+
+        // exists(handle[, options]) - the cheap form of artifact()
+        methods.put("exists", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "m2.exists(handle[, {extension, classifier}])");
+            return GraalProxies.toProxyObject(
+                    unchecked(() -> JsM2.exists(args[0].asString(), optionMap(args, 1))));
+        });
+
+        // lintPom(pom[, options]) - static POM lint, no Maven process
+        methods.put("lintPom", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "m2.lintPom(pom[, {scope, maxFindings}])");
+            return GraalProxies.toProxyObject(
+                    unchecked(() -> JsM2.lintPom(args[0].asString(), optionMap(args, 1))));
+        });
+
+        // parents(pom[, options])
+        methods.put("parents", (ProxyExecutable) args -> {
+            requireArgs(args, 1, "m2.parents(pom)");
+            return GraalProxies.toProxyObject(
+                    unchecked(() -> JsM2.parents(args[0].asString(), optionMap(args, 1))));
         });
 
         // listEntries(handle[, options])

@@ -58,7 +58,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * unset (the default) keeps {@code dependency:<goal>} and lets the POM's parent chain choose the
  * version, which is what it did before this class existed. Setting it pins
  * {@code org.apache.maven.plugins:maven-dependency-plugin:<V>:<goal>}, so the version - and with
- * it the output format that {@link M2Resolver#parseClasspath} reads - no longer depends on which
+ * it the output format that {@link M2Resolver#parseClasspath(String, java.util.List)} reads - no
+ * longer depends on which
  * parent a POM happens to name. It is not the default because a pinned version that is not in the
  * local repository turns every offline read into a failure, and that is a decision for the
  * operator who knows their repository, not for a code default.
